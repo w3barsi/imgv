@@ -11,6 +11,64 @@ priv fn opaque_count(img: image.Image) -> u64 {
     count
 }
 
+priv fn pixel_at(img: image.Image, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = (y * img.w.to_u64() + x) * 4u64
+    (
+        std.Vec.byte(img.pixels, o),
+        std.Vec.byte(img.pixels, o + 1u64),
+        std.Vec.byte(img.pixels, o + 2u64),
+        std.Vec.byte(img.pixels, o + 3u64),
+    )
+}
+
+test "wic probes oversize image and full decode reports too large" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let bytes = std.sys.Fs.read("testdata/oversize.png")?
+        let size = imgv.wic_probe(bytes.view_of())?
+        assert size.w == 9000u32 && size.h == 8000u32
+        assert imgv.wic_decode(bytes.view_of()) is .Err(.TooLarge)
+    }
+}
+
+test "wic scaled decode streams oversize image" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let bytes = std.sys.Fs.read("testdata/oversize.png")?
+        let img = imgv.wic_decode_scaled(bytes.view_of(), 761u32, 676u32)?
+        std.dbg("oversize scaled dims ${img.w}x${img.h}", std.dbg_site())
+        assert img.w == 761u32 && img.h == 676u32
+        assert img.pixels.len() == 761u64 * 676u64 * 4u64
+        let (cr, cg, cb, ca) = pixel_at(img, 380u64, 338u64)
+        assert cg > cr && cg > cb
+        assert ca == 255u8
+        let (r, g, b, a) = pixel_at(img, 0u64, 0u64)
+        assert r > g && r > b
+        assert a == 255u8
+    }
+}
+
+test "wic scaled decode clamps and scales small images" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let bytes = std.sys.Fs.read("testdata/fox.profile0.8bpc.yuv420.avif")?
+        let half = imgv.wic_decode_scaled(bytes.view_of(), 602u32, 400u32)?
+        assert half.w == 602u32 && half.h == 400u32
+        assert half.pixels.len() == 602u64 * 400u64 * 4u64
+        assert opaque_count(half) > 0u64
+        let full = imgv.wic_decode_scaled(bytes.view_of(), 0u32, 0u32)?
+        assert full.w == 1204u32 && full.h == 800u32
+        assert full.pixels.len() == 1204u64 * 800u64 * 4u64
+        assert opaque_count(full) > 0u64
+        let bigger = imgv.wic_decode_scaled(bytes.view_of(), 5000u32, 5000u32)?
+        assert bigger.w == 1204u32 && bigger.h == 800u32
+    }
+}
+
+test "wic scaled decode rejects oversize native request" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let bytes = std.sys.Fs.read("testdata/oversize.png")?
+        assert imgv.wic_decode_scaled(bytes.view_of(), 0u32, 0u32) is .Err(.TooLarge)
+    }
+}
+
 test "wic decodes ICO" {
     provide { std.sys.SystemFs, imgv.Wic } {
         let bytes = std.sys.Fs.read("testdata/sample.ico")?

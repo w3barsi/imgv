@@ -68,7 +68,9 @@ static int imgv_wic_select_frame(IWICBitmapDecoder *decoder, IWICBitmapFrameDeco
 }
 
 // Decodes the largest frame of `data` through WIC into `rgba` (straight RGBA8, row-major).
-// Returns IMGV_WIC_OK, or IMGV_WIC_TOO_SMALL with *out_w/*out_h set when `rgba` is too small.
+// Returns IMGV_WIC_OK, or IMGV_WIC_TOO_SMALL with *out_w/*out_h set when `rgba` is NULL (size
+// probe, regardless of the pixel cap) or too small; IMGV_WIC_TOO_LARGE when `rgba` is non-NULL
+// and the frame exceeds IMGV_WIC_MAX_PIXELS.
 int imgv_wic_decode(const uint8_t *data, size_t data_len, uint8_t *rgba, size_t rgba_len, uint32_t *out_w, uint32_t *out_h) {
     if (!data || data_len == 0u || !out_w || !out_h) return IMGV_WIC_DECODE_ERROR;
     if (data_len > 0xFFFFFFFFu) return IMGV_WIC_UNSUPPORTED;
@@ -104,10 +106,11 @@ int imgv_wic_decode(const uint8_t *data, size_t data_len, uint8_t *rgba, size_t 
     *out_w = w;
     *out_h = h;
 
+    if (!rgba) { result = IMGV_WIC_TOO_SMALL; goto done; }
     uint64_t pixels = (uint64_t)w * (uint64_t)h;
     if (pixels > IMGV_WIC_MAX_PIXELS) { result = IMGV_WIC_TOO_LARGE; goto done; }
     uint64_t need = pixels * 4uLL;
-    if (!rgba || rgba_len < need) { result = IMGV_WIC_TOO_SMALL; goto done; }
+    if (rgba_len < need) { result = IMGV_WIC_TOO_SMALL; goto done; }
 
     hr = IWICImagingFactory_CreateFormatConverter(factory, &conv);
     if (FAILED(hr) || !conv) goto done;
@@ -144,7 +147,118 @@ done:
     return result;
 }
 
-// Size probe: returns IMGV_WIC_TOO_SMALL (with dimensions) for a decodable image, else an error.
+// Decodes the largest frame of `data` through WIC scaled to `target_w` x `target_h` (each axis
+// clamped to the native size; 0 means native) into `rgba` (straight RGBA8, row-major). The shim
+// allocates no full-resolution raster: WIC streams the frame through IWICBitmapScaler.
+// Returns IMGV_WIC_OK; when `rgba` is NULL (size probe) or too small, IMGV_WIC_TOO_SMALL with the
+// clamped target dims in *out_w/*out_h; IMGV_WIC_TOO_LARGE when the target exceeds
+// IMGV_WIC_MAX_PIXELS (checked only when `rgba` is non-NULL).
+int imgv_wic_decode_scaled(const uint8_t *data, size_t data_len, uint32_t target_w, uint32_t target_h,
+                           uint8_t *rgba, size_t rgba_len, uint32_t *out_w, uint32_t *out_h) {
+    if (!data || data_len == 0u || !out_w || !out_h) return IMGV_WIC_DECODE_ERROR;
+    if (data_len > 0xFFFFFFFFu) return IMGV_WIC_UNSUPPORTED;
+    *out_w = 0u;
+    *out_h = 0u;
+
+    HRESULT hr_init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    int did_init = (hr_init == S_OK || hr_init == S_FALSE);
+    if (FAILED(hr_init) && hr_init != RPC_E_CHANGED_MODE) return IMGV_WIC_DECODE_ERROR;
+
+    int result = IMGV_WIC_DECODE_ERROR;
+    IWICImagingFactory *factory = NULL;
+    IWICStream *stream = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICBitmapScaler *scaler = NULL;
+    IWICFormatConverter *conv = NULL;
+
+    HRESULT hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&factory);
+    if (FAILED(hr) || !factory) { result = IMGV_WIC_UNSUPPORTED; goto done; }
+
+    hr = IWICImagingFactory_CreateStream(factory, &stream);
+    if (FAILED(hr) || !stream) goto done;
+    hr = IWICStream_InitializeFromMemory(stream, (BYTE *)data, (DWORD)data_len);
+    if (FAILED(hr)) goto done;
+
+    hr = IWICImagingFactory_CreateDecoderFromStream(factory, (IStream *)stream, NULL, WICDecodeMetadataCacheOnLoad, &decoder);
+    if (FAILED(hr) || !decoder) { result = IMGV_WIC_UNSUPPORTED; goto done; }
+
+    uint32_t w = 0u, h = 0u;
+    result = imgv_wic_select_frame(decoder, &frame, &w, &h);
+    if (result != IMGV_WIC_OK) goto done;
+
+    uint32_t tw = (target_w == 0u || target_w > w) ? w : target_w;
+    uint32_t th = (target_h == 0u || target_h > h) ? h : target_h;
+    if (w == 0u || h == 0u || tw == 0u || th == 0u) { result = IMGV_WIC_DECODE_ERROR; goto done; }
+    *out_w = tw;
+    *out_h = th;
+
+    uint64_t pixels = (uint64_t)tw * (uint64_t)th;
+    if (!rgba) { result = IMGV_WIC_TOO_SMALL; goto done; }
+    if (pixels > IMGV_WIC_MAX_PIXELS) { result = IMGV_WIC_TOO_LARGE; goto done; }
+    uint64_t need = pixels * 4uLL;
+    if (rgba_len < need) { result = IMGV_WIC_TOO_SMALL; goto done; }
+
+    IWICBitmapSource *src = (IWICBitmapSource *)frame;
+    if (tw != w || th != h) {
+        hr = IWICImagingFactory_CreateBitmapScaler(factory, &scaler);
+        if (FAILED(hr) || !scaler) {
+            result = hr == E_OUTOFMEMORY ? IMGV_WIC_NO_MEMORY : IMGV_WIC_DECODE_ERROR;
+            goto done;
+        }
+        hr = IWICBitmapScaler_Initialize(scaler, (IWICBitmapSource *)frame, tw, th, WICBitmapInterpolationModeFant);
+        if (FAILED(hr)) {
+            result = hr == E_OUTOFMEMORY ? IMGV_WIC_NO_MEMORY : IMGV_WIC_DECODE_ERROR;
+            goto done;
+        }
+        src = (IWICBitmapSource *)scaler;
+    }
+
+    hr = IWICImagingFactory_CreateFormatConverter(factory, &conv);
+    if (FAILED(hr) || !conv) {
+        result = hr == E_OUTOFMEMORY ? IMGV_WIC_NO_MEMORY : IMGV_WIC_DECODE_ERROR;
+        goto done;
+    }
+    hr = IWICFormatConverter_Initialize(conv, src, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(hr)) {
+        result = hr == E_OUTOFMEMORY ? IMGV_WIC_NO_MEMORY : IMGV_WIC_DECODE_ERROR;
+        goto done;
+    }
+
+    // WIC writes BGRA straight into the caller's buffer; the shim keeps no full-resolution
+    // staging raster (WIC's scaler streams the frame), so no full-size malloc is needed here.
+    hr = IWICFormatConverter_CopyPixels(conv, NULL, tw * 4u, (UINT)need, rgba);
+    if (FAILED(hr)) {
+        result = hr == E_OUTOFMEMORY ? IMGV_WIC_NO_MEMORY : IMGV_WIC_DECODE_ERROR;
+        goto done;
+    }
+
+    // BGRA -> straight RGBA8 in place.
+    for (uint64_t i = 0u; i < pixels; i++) {
+        uint8_t b = rgba[i * 4u + 0u];
+        uint8_t g = rgba[i * 4u + 1u];
+        uint8_t r = rgba[i * 4u + 2u];
+        uint8_t a = rgba[i * 4u + 3u];
+        rgba[i * 4u + 0u] = r;
+        rgba[i * 4u + 1u] = g;
+        rgba[i * 4u + 2u] = b;
+        rgba[i * 4u + 3u] = a;
+    }
+    result = IMGV_WIC_OK;
+
+done:
+    if (conv) IWICFormatConverter_Release(conv);
+    if (scaler) IWICBitmapScaler_Release(scaler);
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (decoder) IWICBitmapDecoder_Release(decoder);
+    if (stream) IWICStream_Release(stream);
+    if (factory) IWICImagingFactory_Release(factory);
+    if (did_init) CoUninitialize();
+    return result;
+}
+
+// Size probe: returns IMGV_WIC_TOO_SMALL (with dimensions) for any decodable image, even one
+// above IMGV_WIC_MAX_PIXELS, else an error.
 int imgv_wic_info(const uint8_t *data, size_t data_len, uint32_t *out_w, uint32_t *out_h) {
     return imgv_wic_decode(data, data_len, NULL, 0u, out_w, out_h);
 }

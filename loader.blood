@@ -273,10 +273,62 @@ fn clamp_fit_target(v: f32, limit: u32) -> u32 {
     v.to_u32()
 }
 
+/// Largest texture dimension the UI renderer accepts (d3d12 backend `MAX_IMAGE_DIM`).
+const PROXY_MAX_DIM: u32 = 16384u32
+
+/// Fit-to-window display target for an oversized image's proxy, halved until it fits the RGBA
+/// pixel cap and the renderer's single-texture dimension limit. `stage_w`/`stage_h`/`dpi_scale`
+/// must be positive.
+pub fn oversize_proxy_dims(w: u32, h: u32, stage_w: f32, stage_h: f32, dpi_scale: f32) -> (u32, u32) {
+    let fit = fit_scale(w.to_f32(), h.to_f32(), stage_w, stage_h, dpi_scale)
+    let pw = clamp_fit_target(std.f32.ceil(w.to_f32() * fit * dpi_scale), w)
+    let ph = clamp_fit_target(std.f32.ceil(h.to_f32() * fit * dpi_scale), h)
+    while pw.to_u64() * ph.to_u64() > MAX_PIXELS || pw > PROXY_MAX_DIM || ph > PROXY_MAX_DIM {
+        pw = if pw > 1u32 { pw / 2u32 } else { 1u32 }
+        ph = if ph > 1u32 { ph / 2u32 } else { 1u32 }
+    }
+    (pw, ph)
+}
+
+/// Reads an oversized image (native pixels above [[MAX_PIXELS]]) as a WIC-scaled display proxy
+/// that covers the fit-to-window view, so it can be viewed without a full-resolution raster.
+/// Full resolution stays unavailable (save/copy refuse), zoom refinement does not apply and the
+/// proxy is capped to what the renderer can upload. Returns `None` when WIC cannot open the file
+/// or cannot produce the proxy; the caller then keeps the original load error.
+fn load_oversize_proxy(path: str, data: [u8], fmt: Format, file_bytes: u64, stage_w: f32, stage_h: f32, dpi_scale: f32) -> Option<Loaded> needs { Wic } {
+    if !(stage_w > 0.0f32) || !(stage_h > 0.0f32) || !(dpi_scale > 0.0f32) { return .None }
+    let size = match wic_probe(data) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    let w = size.w
+    let h = size.h
+    if w == 0u32 || h == 0u32 { return .None }
+    if w.to_u64() * h.to_u64() <= MAX_PIXELS { return .None }
+    let (tw, th) = oversize_proxy_dims(w, h, stage_w, stage_h, dpi_scale)
+    let img = match wic_decode_scaled(data, tw, th) {
+        .Ok(i) => i,
+        .Err(_) => return .None,
+    }
+    .Some(Loaded {
+        path: path.clone(),
+        format: fmt,
+        image: img,
+        file_bytes,
+        full_w: w,
+        full_h: h,
+        lod: true,
+        dpi: read_dpi(data, fmt),
+        color: read_color_type(data, fmt),
+    })
+}
+
 /// Reads one image file for display. JPEGs larger than [[LOD_TRIGGER_PIXELS]] are decoded at
 /// the smallest DCT scale that still covers the fit-to-window size in physical pixels
-/// (`lod: true`, `full_w`/`full_h` hold the full-resolution dimensions); all other images,
-/// invalid stage/DPI arguments and unsupported scales are decoded at full resolution.
+/// (`lod: true`, `full_w`/`full_h` hold the full-resolution dimensions). Other images that
+/// exceed [[MAX_PIXELS]] fall back to a WIC-scaled fit-to-window proxy (`lod: true`) when one can
+/// be decoded; all other images, invalid stage/DPI arguments and unsupported scales are decoded
+/// at full resolution.
 pub fn load_file_for_view(path: str, stage_w: f32, stage_h: f32, dpi_scale: f32) -> Result<Loaded, LoadError> needs { std.sys.Fs, Wic } {
     let raw = try { std.sys.Fs.read(path)? }
     let bytes = match raw {
@@ -340,7 +392,15 @@ pub fn load_file_for_view(path: str, stage_w: f32, stage_h: f32, dpi_scale: f32)
             }
         }
     }
-    loaded_full_from_bytes(path, data, fmt, file_bytes)
+    let full: Result<Loaded, LoadError> = loaded_full_from_bytes(path, data, fmt, file_bytes)
+    if full is .Ok(_) { return full }
+    if full is .Err(.TooLarge) {
+        let .Some(proxy) = load_oversize_proxy(path, data, fmt, file_bytes, stage_w, stage_h, dpi_scale) else {
+            return .Err(.TooLarge)
+        }
+        return .Ok(proxy)
+    }
+    full
 }
 
 /// Reads and fully decodes one image file at full resolution (never uses the LOD proxy).

@@ -756,3 +756,43 @@ inches (`pixels / DPI`).
   400 × 280 px 1.3 × 0.9 in`, fox.avif `AVIF RGB 78.9 KB 1204 × 800 px 12.5 × 8.3 in`, hato.avif
   `AVIF RGB 253.0 KB 3082 × 2048 px 32.1 × 21.3 in`, sample.heic `HEIC RGB 2.1 MB 3213 × 5712 px
   33.5 × 59.5 in`, sample.ico `ICO RGBA 45.2 KB 64 × 64 px 0.7 × 0.7 in`.
+
+---
+
+## Task (2026-12-30): view oversized images via a WIC-scaled display proxy
+
+Problem: `LOGO CAFE copy3.png` (28800×9976 = 287.3 MP RGBA PNG, 8.8 MB) showed
+"Can't open ...: the image is too large to display." Native PNG decode is full-resolution only; the
+image package caps one RGBA raster and the PNG inflated stream at 256 MiB (64 MP), imgv's loader and
+WIC decode cap at 64 MP, and the renderer's single texture is capped at 16384 px per axis. On copy3
+one RGBA raster would be 1.07 GiB and the inflated PNG stream 1.15 GB.
+
+Change:
+- `win/wic.c`: `imgv_wic_info` now reports dims for any decodable frame (probe before the pixel
+  cap); `imgv_wic_decode` with a real buffer still enforces `IMGV_WIC_MAX_PIXELS`. New
+  `imgv_wic_decode_scaled` streams the frame through `IWICBitmapScaler` (Fant) +
+  `IWICFormatConverter` (32bppBGRA) directly into the caller's buffer, in-place BGRA→RGBA swizzle,
+  no full-resolution raster or staging malloc. Probe: copy3 4096×1419 in 1.2 s at 42 MB peak WS.
+- `wic.blood`: `Wic.decode_scaled` extern, `WicSize`, `wic_probe(data)`, `wic_decode_scaled(data, tw, th)`.
+- `loader.blood`: `PROXY_MAX_DIM = 16384`, `pub fn oversize_proxy_dims(...)` (fit-to-window target,
+  halved until ≤ MAX_PIXELS and ≤ 16384 per axis), private `load_oversize_proxy`; the non-JPEG
+  `load_file_for_view` tail falls back to it on `.TooLarge` (JPEG DCT LOD path untouched). Returns
+  `lod: true` with `full_w/full_h` = native dims. `load_file`, `load_full_from_file` and
+  `load_bytes` stay strict (`.TooLarge`), so save/copy on such a proxy refuse via `materialize_full`
+  instead of writing the downscaled pixels; no zoom refinement for these proxies (upscaled beyond
+  fit) and the info panel shows preview.
+- `testdata/oversize.png`: 9000×8000 RGBA fixture (310 KB; red field with a green center).
+- Tests: `wic_tests.blood` (probe, scaled decode colors, clamps, over-cap rejection);
+  `loader_tests.blood` (`oversize_proxy_dims` budgets, fit proxy 761×676, 2x DPI 1521×1352, full
+  loaders still `.TooLarge`, invalid stage `.TooLarge`).
+
+Verified: `blood check` ok, `blood test` 132/132, `blood lint` 0 imgv findings, C shim
+`-Wall -Wextra -Wpedantic` clean, `blood build imgv.main -o dist\imgv.exe` ok. Live (1080×720):
+`copy3.png` opens at fit (4%, footer `PNG RGBA 8.8 MB 28800 × 9976 px 96.0 × 33.3 in`, WS 114 MB);
+`LOGO CAFE.png` (71.8 MP) opens (WS 113 MB, 8%); `copy.png` (34.6 MP, under cap) keeps the
+full-res path (WS 373 MB).
+
+Review (fresh read-only subagent): no blocking findings; applied nits (NaN-safe stage/scale guard,
+`load_bytes` `.TooLarge` assertion, extern/C doc comments). Left as-is: the fit proxy does not
+refine for zooming past fit, JPEGs above 64 MP still take the old error, and save/copy on such a
+proxy refuse with "Couldn't load full resolution".

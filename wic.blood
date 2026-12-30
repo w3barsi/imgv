@@ -7,14 +7,20 @@ pub const WIC_MAX_PIXELS: u64 = 67_108_864u64
 /// Low-level C ABI of `win/wic.c`. `shareable`: every call creates and releases its own WIC
 /// objects (no shared mutable state), so the refine worker thread may decode through it too.
 pub shareable extern service Wic {
-    /// Size probe: 1 with `out_w`/`out_h` filled for a decodable image; 2 decode error, 3
-    /// unsupported/no codec, 4 too large, 5 out of memory.
+    /// Size probe: 1 with `out_w`/`out_h` filled for any decodable image, even one above
+    /// [[WIC_MAX_PIXELS]]; 2 decode error, 3 unsupported/no codec, 4 too large, 5 out of memory.
     fn info(data: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "imgv_wic_info"
 
-    /// Decodes `data` into `rgba` (straight RGBA8). Returns 0 on success, 1 when `rgba` is too
-    /// small (`out_w`/`out_h` are filled in), 2 decode error, 3 unsupported/no codec,
-    /// 4 too large, 5 out of memory.
+    /// Decodes `data` into `rgba` (straight RGBA8). Returns 0 on success, 1 with `out_w`/`out_h`
+    /// filled in when `rgba` is too small or for a size probe (see [[Wic.info]]), 2 decode error,
+    /// 3 unsupported/no codec, 4 too large, 5 out of memory.
     fn decode(data: [u8], mut rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "imgv_wic_decode"
+
+    /// Decodes `data` scaled to `target_w` x `target_h` per axis (0 or above the native size
+    /// clamps to the native size) into `rgba` (straight RGBA8) through WIC's scaler. Returns 0 on
+    /// success, 1 with the clamped target dims in `out_w`/`out_h` when `rgba` is too small or for
+    /// a size probe, 2 decode error, 3 unsupported/no codec, 4 too large, 5 out of memory.
+    fn decode_scaled(data: [u8], target_w: u32, target_h: u32, mut rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "imgv_wic_decode_scaled"
 
     /// Size probe for [[decode_cmyk]]: returns 1 with the output dimensions for a CMYK JPEG.
     fn cmyk_info(data: [u8], target_w: u32, target_h: u32, mut out_w: u32, mut out_h: u32) -> i32 = "imgv_wic_cmyk_info"
@@ -27,6 +33,19 @@ pub shareable extern service Wic {
 
 @derive(Eq, Show, Copy)
 pub enum WicError { Unsupported, Malformed, TooLarge, OutOfMemory }
+
+@derive(Eq, Show, Copy)
+pub struct WicSize { w: u32, h: u32 }
+
+/// Native pixel dimensions of any WIC-decodable image, even when it exceeds [[WIC_MAX_PIXELS]].
+pub fn wic_probe(data: [u8]) -> Result<WicSize, WicError> needs { Wic } {
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let r = Wic.info(data, mut w, mut h)
+    if r != 1i32 { return .Err(wic_error(r)) }
+    if w == 0u32 || h == 0u32 { return .Err(.Malformed) }
+    .Ok(WicSize { w, h })
+}
 
 /// Decodes any image a WIC codec on this machine understands (AVIF, HEIC, ICO, ...).
 pub fn wic_decode(data: [u8]) -> Result<image.Image, WicError> needs { Wic } {
@@ -49,6 +68,33 @@ pub fn wic_decode(data: [u8]) -> Result<image.Image, WicError> needs { Wic } {
         .Ok(image.Image { w: w2, h: h2, pixels: px })
     } else {
         .Err(wic_error(r1))
+    }
+}
+
+/// Decodes any WIC-readable image scaled to `target_w` x `target_h` (0 or above the native size
+/// clamps to the native size) through WIC's scaler, streaming the full-resolution frame. Fails
+/// with `.TooLarge` when the requested output exceeds [[WIC_MAX_PIXELS]].
+pub fn wic_decode_scaled(data: [u8], target_w: u32, target_h: u32) -> Result<image.Image, WicError> needs { Wic } {
+    let sz = wic_probe(data)?
+    let nw = sz.w
+    let nh = sz.h
+    let ow = if target_w == 0u32 || target_w > nw { nw } else { target_w }
+    let oh = if target_h == 0u32 || target_h > nh { nh } else { target_h }
+    if ow == 0u32 || oh == 0u32 { return .Err(.Malformed) }
+    let uow = ow.to_u64()
+    let uoh = oh.to_u64()
+    if uow > WIC_MAX_PIXELS / uoh { return .Err(.TooLarge) }
+    let need = uow * uoh * 4u64
+    let px: Vec<u8> = std.Vec.zeroed_u8(need)
+    let out: [u8] = std.Vec.view_of_mut(mut px)
+    let w2: u32 = ow
+    let h2: u32 = oh
+    let r = Wic.decode_scaled(data, ow, oh, mut out, mut w2, mut h2)
+    if r == 0i32 {
+        if w2 != ow || h2 != oh { return .Err(.Malformed) }
+        .Ok(image.Image { w: w2, h: h2, pixels: px })
+    } else {
+        .Err(wic_error(r))
     }
 }
 
