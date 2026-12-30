@@ -1,0 +1,129 @@
+/// Folder browsing: the natural-sorted list of supported images beside the current file.
+namespace imgv
+
+pub struct Folder {
+    pub dir: str = ""
+    pub paths: Vec<str> = []
+    pub index: Option<u64> = .None
+}
+
+/// Directory part of `path`, using both slash kinds; `.` when the path has no directory.
+pub fn parent_dir(path: str) -> str {
+    let n = path.len()
+    let end = n
+    while end > 0u64 && (path.byte(end - 1u64) == '/' || path.byte(end - 1u64) == '\\') { end -= 1u64 }
+    if end == 0u64 { return path.clone() }
+    let sep: Option<u64> = .None
+    let i = end
+    while i > 0u64 {
+        let b = path.byte(i - 1u64)
+        if b == '/' || b == '\\' {
+            sep = .Some(i - 1u64)
+            break
+        }
+        i -= 1u64
+    }
+    match sep {
+        .None => {
+            if end >= 2u64 && path.byte(1u64) == ':' && std.text.is_ascii_alpha(path.byte(0u64)) {
+                if n > 2u64 && (path.byte(2u64) == '/' || path.byte(2u64) == '\\') {
+                    slice_str(path, 0u64, 3u64)
+                } else {
+                    slice_str(path, 0u64, 2u64)
+                }
+            } else {
+                "."
+            }
+        }
+        .Some(at) => {
+            if at == 0u64 {
+                slice_str(path, 0u64, 1u64)
+            } else if at == 2u64 && path.byte(1u64) == ':' && std.text.is_ascii_alpha(path.byte(0u64)) {
+                slice_str(path, 0u64, 3u64)
+            } else {
+                slice_str(path, 0u64, at)
+            }
+        }
+    }
+}
+
+fn names_eq(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+fn nat_less_path(a: str, b: str) -> bool {
+    nat_cmp(base_name(a), base_name(b)) < 0i32
+}
+
+/// Lists the images beside `file_path` (sorted naturally by file name) and locates it.
+/// `file_path` is always included even when its directory cannot be listed or its extension
+/// is not a recognized image extension, so it stays viewable and navigable.
+pub fn Folder.scan(file_path: str) -> Folder needs { std.sys.Fs } {
+    let dir = parent_dir(file_path)
+    let name = base_name(file_path)
+    let paths: Vec<str> = []
+    let raw = try { std.sys.Fs.list(dir)? }
+    match raw {
+        .Ok(entries) => {
+            for e in entries {
+                if e.kind is .File && !e.name.is_empty() && Format.is_image_path(e.name) {
+                    paths.push(std.path.join(dir, e.name))
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let found = false
+    let i: u64 = 0u64
+    while i < paths.len() {
+        if names_eq(base_name(paths[i]), name) { found = true }
+        i += 1u64
+    }
+    if !found && !name.is_empty() {
+        paths.push(file_path.clone())
+    }
+    let a: u64 = 1u64
+    while a < paths.len() {
+        let j = a
+        while j > 0u64 && nat_less_path(paths[j], paths[j - 1u64]) {
+            std.Vec.swap(mut paths, j, j - 1u64)
+            j -= 1u64
+        }
+        a += 1u64
+    }
+    let index: Option<u64> = .None
+    let k: u64 = 0u64
+    while k < paths.len() {
+        if names_eq(base_name(paths[k]), name) { index = .Some(k) }
+        k += 1u64
+    }
+    Folder { dir, paths, index }
+}
+
+pub fn Folder.len(f: Folder) -> u64 {
+    f.paths.len()
+}
+
+pub fn Folder.path_at(f: Folder, i: u64) -> str {
+    if i < f.paths.len() { f.paths[i].clone() } else { "" }
+}
+
+/// Index after moving `delta` entries (+1 next, -1 previous), wrapping around both ends.
+pub fn Folder.step_index(f: Folder, delta: i64) -> Option<u64> {
+    let n = f.paths.len()
+    if n == 0u64 { return .None }
+    let cur: i64 = match f.index {
+        .Some(i) => i.to_i64()
+        .None => 0i64
+    }
+    let m = (cur + delta) % n.to_i64()
+    .Some((if m < 0i64 { m + n.to_i64() } else { m }).to_u64())
+}
+
+/// Position label like `3 / 12` for the footer.
+pub fn Folder.position_text(f: Folder) -> str {
+    match f.index {
+        .Some(i) => "${i + 1u64} / ${f.paths.len()}",
+        .None => "0 / ${f.paths.len()}",
+    }
+}

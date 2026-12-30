@@ -1,0 +1,239 @@
+namespace imgv_tests
+
+fn refine_px_at(pixels: Vec<u8>, w: u64, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = (y * w + x) * 4u64
+    (
+        std.Vec.byte(pixels, o),
+        std.Vec.byte(pixels, o + 1u64),
+        std.Vec.byte(pixels, o + 2u64),
+        std.Vec.byte(pixels, o + 3u64),
+    )
+}
+
+test "decode_refine reads big jpeg at scale 1 with identity orient" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let res = imgv.decode_refine(imgv.RefineReq {
+            path: "testdata/big.jpg",
+            scale: 1u32,
+            orient: imgv.Orient.identity(),
+            gen: 42u64,
+        })
+        assert res.ok
+        assert res.lod
+        assert res.scale == 1u32
+        assert res.gen == 42u64
+        assert res.base_w == 13800u32 && res.base_h == 2700u32
+        assert res.w == 1725u32 && res.h == 338u32
+        assert res.pixels.len() == 1725u64 * 338u64 * 4u64
+        // A spot pixel inside the photo is opaque and not black.
+        let (r, g, b, a) = refine_px_at(res.pixels, 1725u64, 862u64, 169u64)
+        assert a == 255u8
+        assert r > 0u8 || g > 0u8 || b > 0u8
+        // CMYK JPEG: the proxy uses the color-managed (embedded ICC -> sRGB) decode, so the pink
+        // paddle pixel matches the loader's color-managed value rather than the naive multiply.
+        let (cr, cg, cb, ca) = refine_px_at(res.pixels, 1725u64, 918u64, 80u64)
+        assert ca == 255u8
+        let dr = if cr > 227u8 { cr - 227u8 } else { 227u8 - cr }
+        let dg = if cg > 53u8 { cg - 53u8 } else { 53u8 - cg }
+        let db = if cb > 148u8 { cb - 148u8 } else { 148u8 - cb }
+        assert dr <= 4u8 && dg <= 6u8 && db <= 4u8
+    }
+}
+
+test "decode_refine applies pending orient to big jpeg proxies" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let rot_orient = imgv.Orient.rot_cw(imgv.Orient.identity())
+        let flip_orient = imgv.Orient.flip_h(imgv.Orient.identity())
+
+        let rot = imgv.decode_refine(imgv.RefineReq {
+            path: "testdata/big.jpg",
+            scale: 1u32,
+            orient: rot_orient,
+            gen: 12u64,
+        })
+        assert rot.ok
+        assert rot.lod
+        assert rot.scale == 1u32 && rot.gen == 12u64
+        assert rot.base_w == 13800u32 && rot.base_h == 2700u32
+        assert rot.w == 338u32 && rot.h == 1725u32
+        assert rot.pixels.len() == 338u64 * 1725u64 * 4u64
+
+        let flipped = imgv.decode_refine(imgv.RefineReq {
+            path: "testdata/big.jpg",
+            scale: 1u32,
+            orient: flip_orient,
+            gen: 13u64,
+        })
+        assert flipped.ok
+        assert flipped.lod
+        assert flipped.scale == 1u32 && flipped.gen == 13u64
+        assert flipped.base_w == 13800u32 && flipped.base_h == 2700u32
+        assert flipped.w == 1725u32 && flipped.h == 338u32
+        assert flipped.pixels.len() == 1725u64 * 338u64 * 4u64
+
+        // flip_h is its own inverse: flipping the decoded mirror back recovers the unrotated
+        // pixels, which rot_cw via transform_rgba must match.
+        let unflipped = imgv.transform_rgba(flipped.w, flipped.h, std.Vec.view_of(flipped.pixels), flip_orient)
+        assert unflipped.w == 1725u32 && unflipped.h == 338u32
+        let expect_rot = imgv.transform_rgba(unflipped.w, unflipped.h, std.Vec.view_of(unflipped.pixels), rot_orient)
+        assert expect_rot.w == rot.w && expect_rot.h == rot.h
+        assert expect_rot.pixels == rot.pixels
+    }
+}
+
+test "decode_refine failures echo scale and gen with zeroed fields" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let missing = imgv.decode_refine(imgv.RefineReq {
+            path: "testdata/definitely_missing_file_xyz.jpg",
+            scale: 1u32,
+            orient: imgv.Orient.identity(),
+            gen: 77u64,
+        })
+        assert !missing.ok
+        assert !missing.lod
+        assert missing.pixels.len() == 0u64
+        assert missing.base_w == 0u32 && missing.base_h == 0u32
+        assert missing.w == 0u32 && missing.h == 0u32
+        assert missing.scale == 1u32 && missing.gen == 77u64
+
+        let bad_scale = imgv.decode_refine(imgv.RefineReq {
+            path: "testdata/big.jpg",
+            scale: 3u32,
+            orient: imgv.Orient.identity(),
+            gen: 78u64,
+        })
+        assert !bad_scale.ok
+        assert !bad_scale.lod
+        assert bad_scale.pixels.len() == 0u64
+        assert bad_scale.base_w == 0u32 && bad_scale.base_h == 0u32
+        assert bad_scale.w == 0u32 && bad_scale.h == 0u32
+        assert bad_scale.scale == 3u32 && bad_scale.gen == 78u64
+
+        let not_jpeg = imgv.decode_refine(imgv.RefineReq {
+            path: "testdata/fox.profile0.8bpc.yuv420.avif",
+            scale: 1u32,
+            orient: imgv.Orient.identity(),
+            gen: 9u64,
+        })
+        assert !not_jpeg.ok
+        assert !not_jpeg.lod
+        assert not_jpeg.pixels.len() == 0u64
+        assert not_jpeg.base_w == 0u32 && not_jpeg.base_h == 0u32
+        assert not_jpeg.w == 0u32 && not_jpeg.h == 0u32
+        assert not_jpeg.scale == 1u32 && not_jpeg.gen == 9u64
+    }
+}
+
+test "decode_refine scale 8 returns full-resolution pixels without lod" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let res = imgv.decode_refine(imgv.RefineReq {
+            path: "testdata/1 copy.jpg",
+            scale: 8u32,
+            orient: imgv.Orient.identity(),
+            gen: 5u64,
+        })
+        assert res.ok
+        assert !res.lod
+        assert res.scale == 8u32 && res.gen == 5u64
+        assert res.base_w == 2400u32 && res.base_h == 5044u32
+        assert res.w == 2400u32 && res.h == 5044u32
+        assert res.pixels.len() == 2400u64 * 5044u64 * 4u64
+
+        // The pending orientation applies to full-resolution output as well.
+        let rot = imgv.decode_refine(imgv.RefineReq {
+            path: "testdata/1 copy.jpg",
+            scale: 8u32,
+            orient: imgv.Orient.rot_cw(imgv.Orient.identity()),
+            gen: 6u64,
+        })
+        assert rot.ok && !rot.lod
+        assert rot.base_w == 2400u32 && rot.base_h == 5044u32
+        assert rot.w == 5044u32 && rot.h == 2400u32
+        assert rot.pixels.len() == 5044u64 * 2400u64 * 4u64
+    }
+}
+
+test "decode_refine scale 8 color-manages a CMYK JPEG at full resolution" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let res = imgv.decode_refine(imgv.RefineReq {
+            path: "testdata/cmyk_swop.jpg",
+            scale: 8u32,
+            orient: imgv.Orient.identity(),
+            gen: 21u64,
+        })
+        assert res.ok && !res.lod
+        assert res.scale == 8u32 && res.gen == 21u64
+        assert res.base_w == 400u32 && res.base_h == 280u32
+        assert res.w == 400u32 && res.h == 280u32
+        assert res.pixels.len() == 400u64 * 280u64 * 4u64
+        // Embedded SWOP profile -> sRGB values (the naive CMYK multiply gives (7,78,253) here).
+        let (r, g, b, a) = refine_px_at(res.pixels, 400u64, 220u64, 70u64)
+        assert a == 255u8
+        let dr = if r > 8u8 { r - 8u8 } else { 8u8 - r }
+        let dg = if g > 91u8 { g - 91u8 } else { 91u8 - g }
+        let db = if b > 169u8 { b - 169u8 } else { 169u8 - b }
+        assert dr <= 3u8 && dg <= 3u8 && db <= 3u8
+    }
+}
+
+test "refine_worker round-trips two requests on a worker thread" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, imgv.Wic } {
+        let req_ch = std.sync.Channel.new<imgv.RefineReq>(1u64)
+        let res_ch = std.sync.Channel.new<imgv.RefineRes>(4u64)
+        let ok = scope {
+            let worker: std.tasks.Task<u32, std.tasks.NoError> = fork { imgv.refine_worker(req_ch, res_ch) }
+            let s1 = req_ch.send(imgv.RefineReq {
+                path: "testdata/big.jpg",
+                scale: 1u32,
+                orient: imgv.Orient.identity(),
+                gen: 7u64,
+            })
+            let s2 = req_ch.send(imgv.RefineReq {
+                path: "testdata/big.jpg",
+                scale: 2u32,
+                orient: imgv.Orient.rot_cw(imgv.Orient.identity()),
+                gen: 8u64,
+            })
+            let r1 = res_ch.recv_timeout(60_000_000_000u64)
+            let r2 = res_ch.recv_timeout(60_000_000_000u64)
+            std.sync.Channel.close(req_ch)
+            let joined = std.tasks.Task.join<u32, std.tasks.NoError>(move worker)
+            std.sync.Channel.release<imgv.RefineReq>(move req_ch)
+
+            let first_ok = match r1 {
+                .Ok(res) => res.ok && res.lod && res.scale == 1u32 && res.gen == 7u64 && res.base_w == 13800u32 && res.base_h == 2700u32 && res.w == 1725u32 && res.h == 338u32 && res.pixels.len() == 1725u64 * 338u64 * 4u64,
+                .Err(_) => false,
+            }
+            let second_ok = match r2 {
+                .Ok(res) => res.ok && res.lod && res.scale == 2u32 && res.gen == 8u64 && res.base_w == 13800u32 && res.base_h == 2700u32 && res.w == 675u32 && res.h == 3450u32 && res.pixels.len() == 675u64 * 3450u64 * 4u64,
+                .Err(_) => false,
+            }
+            let worker_ok = match joined {
+                .Ok(code) => code == 0u32,
+                .Err(_) => false,
+            }
+            s1 is .Ok(_) && s2 is .Ok(_) && first_ok && second_ok && worker_ok
+        }
+        std.sync.Channel.release<imgv.RefineRes>(move res_ch)
+        assert ok
+    }
+}
+
+test "refine_worker stops when the request channel closes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, imgv.Wic } {
+        let req_ch = std.sync.Channel.new<imgv.RefineReq>(1u64)
+        let res_ch = std.sync.Channel.new<imgv.RefineRes>(4u64)
+        let ok = scope {
+            let worker: std.tasks.Task<u32, std.tasks.NoError> = fork { imgv.refine_worker(req_ch, res_ch) }
+            std.sync.Channel.close(req_ch)
+            let joined = std.tasks.Task.join<u32, std.tasks.NoError>(move worker)
+            std.sync.Channel.release<imgv.RefineReq>(move req_ch)
+            match joined {
+                .Ok(code) => code == 0u32,
+                .Err(_) => false,
+            }
+        }
+        std.sync.Channel.release<imgv.RefineRes>(move res_ch)
+        assert ok
+    }
+}

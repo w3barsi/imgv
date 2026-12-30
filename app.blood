@@ -1,0 +1,1430 @@
+/// The imgv application: state, message handling, toolbar and stage rendering.
+namespace imgv
+
+pub const TOOLBAR_H: f32 = 44.0
+pub const FOOTER_H: f32 = 32.0
+/// Idle time after the last zoom/view change before a large-JPEG detail level is loaded in the
+/// background, so fast scrolling never starts decodes that would be stale before they finish.
+pub const REFINE_DEBOUNCE_NS: u64 = 120_000_000u64
+/// UI loop wake interval while a background detail decode is in flight (bounds result hand-off latency).
+pub const REFINE_POLL_NS: u64 = 16_000_000u64
+
+@derive(Copy, Show)
+pub enum Msg {
+    Quit
+    Resized { w: f32, h: f32, scale: f32 }
+    Prev
+    Next
+    First
+    Last
+    ZoomIn
+    ZoomOut
+    Fit
+    Actual
+    RotateCw
+    RotateCcw
+    FlipHorizontal
+    FlipVertical
+    ToggleFullscreen
+    OpenDialog
+    Save
+    SaveAsDialog
+    CopyImage
+    PasteImage
+    ToggleInfo
+    Escape
+    PointerDown { x: f32, y: f32, clicks: u32 }
+    PointerMove { x: f32, y: f32 }
+    PointerUp
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool }
+    /// Timer wake for the refine pump (debounce deadline or in-flight poll); no state effect itself.
+    RefineTick
+}
+
+pub struct State {
+    // Window metrics (logical points; stage height = win_h - TOOLBAR_H - FOOTER_H).
+    win_w: f32 = 1080.0
+    win_h: f32 = 720.0
+    scale: f32 = 1.0
+
+    // Current image. `img_w`/`img_h` are the full document dimensions; `pixels` may hold a
+    // downscaled display proxy (`lod == true`) of `lod_w` x `lod_h` pixels while `orient` records
+    // the pending transform relative to the file on disk. When `lod == false`, `lod_w`/`lod_h`
+    // equal `img_w`/`img_h`, `pixels` are full resolution and `orient` is identity.
+    has_image: bool = false
+    img_w: u32 = 0u32
+    img_h: u32 = 0u32
+    /// Print resolution of the document in DPI; physical size is `img_w / dpi.x` by
+    /// `img_h / dpi.y` inches. Axes swap with quarter turns; saves reset it to the 96 DPI default.
+    dpi: Dpi = Dpi {}
+    lod: bool = false
+    lod_w: u32 = 0u32
+    lod_h: u32 = 0u32
+    orient: Orient = Orient {}
+    pixels: Vec<u8> = []
+    path: str = ""
+    format: Format = .Unknown
+    /// Source color type of the current file (RGB, RGBA, Grayscale, Indexed, CMYK, ...).
+    color: ColorType = .Unknown
+    file_bytes: u64 = 0u64
+    modified: bool = false
+    folder: Folder = Folder {}
+    title: str = "imgv"
+
+    // View transform and drag state.
+    view: View = View {}
+    dragging: bool = false
+    drag_x: f32 = 0.0
+    drag_y: f32 = 0.0
+
+    // Async detail refinement for large JPEGs (worker thread in refine.blood, pump_refine in the
+    // Runner loop body). `view_gen` bumps on every view/document change; `doc_gen` bumps when
+    // pixels or `orient` change so an in-flight decode for an older document is discarded.
+    view_gen: u64 = 0u64
+    doc_gen: u64 = 0u64
+    /// `(refine_view, refine_want)` is the debounce budget for the view it was armed for.
+    refine_view: u64 = 0u64
+    /// Wanted JPEG DCT scale (1, 2, 4 or 8) for the armed budget; 0 when none.
+    refine_want: u32 = 0u32
+    /// Absolute wake time (Runner clock ns) when the armed budget elapses; 0 = not armed
+    /// (idle, sent, or a load for this view already failed).
+    refine_deadline_ns: u64 = 0u64
+    /// True while the worker thread holds a request (result not yet drained).
+    refine_busy: bool = false
+
+    // Overlays.
+    show_info: bool = false
+    fullscreen: bool = false
+    status: str = ""
+    has_error: bool = false
+    error_text: str = ""
+
+    // GPU image slot (drained between Runner turns).
+    image: ui.ImageId = ui.ImageId.none()
+    need_upload: bool = false
+    need_replace: bool = false
+    need_release: bool = false
+}
+
+pub fn stage_height(win_h: f32) -> f32 {
+    let used = TOOLBAR_H + FOOTER_H
+    if win_h > used { win_h - used } else { 0.0 }
+}
+
+fn size_text(n: u64) -> str {
+    if n < 1024u64 { return "${n} B" }
+    if n < 1048576u64 {
+        let kb = n.to_f64() / 1024.0
+        return "${tenths(kb)} KB"
+    }
+    let mb = n.to_f64() / 1048576.0
+    "${tenths(mb)} MB"
+}
+
+fn tenths(v: f64) -> str {
+    let scaled = (v * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10u64
+    let frac = scaled % 10u64
+    "${whole}.${frac}"
+}
+
+fn pct_text(zoom: f32, scale: f32) -> str {
+    let p = zoom * scale * 100.0 + 0.5
+    let n = if p < 1.0 { 1u32 } else if p > 99999.0 { 99999u32 } else { p.to_u32() }
+    "${n}%"
+}
+
+fn title_for(path: str) -> str {
+    if path.is_empty() { "imgv" } else { "${base_name(path)} — imgv" }
+}
+
+fn suggested_save_name(path: str) -> str {
+    if path.is_empty() { return "clipboard.png" }
+    let name = base_name(path)
+    if Format.can_encode(Format.from_path(path)) { return name.clone() }
+    let ext = path_extension(path)
+    let n = name.len()
+    let png_ext = std.text.concat(".", Format.Png.ext())
+    if !ext.is_empty() && n > ext.len() + 1u64 {
+        let stem = slice_str(name, 0u64, n - ext.len() - 1u64)
+        return std.text.concat(stem, png_ext)
+    }
+    std.text.concat(name, png_ext)
+}
+
+fn ensure_encodable_ext(path: str) -> str {
+    if Format.can_encode(Format.from_path(path)) { return path.clone() }
+    std.text.concat(path, std.text.concat(".", Format.Png.ext()))
+}
+
+fn wheel_factor(dy: f32, precise: bool) -> f32 {
+    if dy == 0.0 { return 1.0 }
+    if precise {
+        let k = -dy * 0.004
+        let kc = if k > 0.5 { 0.5 } else if k < -0.5 { -0.5 } else { k }
+        1.0 + kc
+    } else if dy < 0.0 {
+        ZOOM_STEP
+    } else {
+        1.0 / ZOOM_STEP
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// State transitions (called from the update closure in run_app).
+// ---------------------------------------------------------------------------------------------
+
+/// Marks the view (zoom, window size, rotation, new document) as changed: `pump_refine` restarts
+/// the debounce and re-evaluates the detail level wanted for the current view.
+fn note_view(mut s: State) {
+    s.view_gen += 1u64
+}
+
+/// Marks the document pixels/orientation as changed outside the async refine path, invalidating
+/// any in-flight detail decode (results carry the `doc_gen` they were requested for).
+fn touch_doc(mut s: State) {
+    s.doc_gen += 1u64
+    s.view_gen += 1u64
+}
+
+fn apply_loaded(mut s: State, move loaded: Loaded, move folder: Folder) {
+    let fw = if loaded.full_w > 0u32 { loaded.full_w } else { loaded.image.w }
+    let fh = if loaded.full_h > 0u32 { loaded.full_h } else { loaded.image.h }
+    let lw = loaded.image.w
+    let lh = loaded.image.h
+    s.has_image = true
+    s.img_w = fw
+    s.img_h = fh
+    s.dpi = loaded.dpi
+    s.lod = loaded.lod
+    s.lod_w = lw
+    s.lod_h = lh
+    s.orient = Orient.identity()
+    s.pixels = loaded.image.pixels
+    s.path = loaded.path
+    s.format = loaded.format
+    s.color = loaded.color
+    s.file_bytes = loaded.file_bytes
+    s.modified = false
+    s.error_text = ""
+    s.has_error = false
+    s.view = fit_view()
+    s.dragging = false
+    s.status = ""
+    s.folder = folder
+    s.title = title_for(s.path)
+    s.need_replace = !s.image.is_none()
+    s.need_upload = s.image.is_none()
+    touch_doc(mut s)
+}
+
+fn apply_pasted(mut s: State, move loaded: Loaded) {
+    s.has_image = true
+    s.img_w = loaded.image.w
+    s.img_h = loaded.image.h
+    s.dpi = loaded.dpi
+    s.lod = false
+    s.lod_w = loaded.image.w
+    s.lod_h = loaded.image.h
+    s.orient = Orient.identity()
+    s.pixels = loaded.image.pixels
+    s.path = ""
+    s.format = loaded.format
+    s.color = loaded.color
+    s.file_bytes = loaded.file_bytes
+    s.modified = true
+    s.error_text = ""
+    s.has_error = false
+    s.view = fit_view()
+    s.dragging = false
+    s.status = "Pasted image from clipboard"
+    s.folder = Folder {}
+    s.title = "clipboard.png — imgv"
+    s.need_replace = !s.image.is_none()
+    s.need_upload = s.image.is_none()
+    touch_doc(mut s)
+}
+
+fn show_load_error(mut s: State, path: str, e: LoadError, move folder: Folder) {
+    s.has_image = false
+    s.img_w = 0u32
+    s.img_h = 0u32
+    s.dpi = Dpi {}
+    s.lod = false
+    s.lod_w = 0u32
+    s.lod_h = 0u32
+    s.orient = Orient.identity()
+    s.pixels = std.Vec.zeroed_u8(0u64)
+    s.path = path.clone()
+    s.format = Format.from_path(path)
+    s.color = .Unknown
+    s.file_bytes = 0u64
+    s.modified = false
+    s.error_text = LoadError.text(e, path)
+    s.has_error = true
+    s.dragging = false
+    s.status = ""
+    s.view = fit_view()
+    s.folder = folder
+    s.title = title_for(path)
+    if !s.image.is_none() { s.need_release = true }
+    s.need_upload = false
+    s.need_replace = false
+    touch_doc(mut s)
+}
+
+fn load_and_show(mut s: State, path: str) needs { std.sys.Fs, Wic } {
+    let folder = Folder.scan(path)
+    let sw = s.win_w
+    let sh = stage_height(s.win_h)
+    match load_file_for_view(path, sw, sh, s.scale) {
+        .Ok(loaded) => apply_loaded(mut s, loaded, folder)
+        .Err(e) => show_load_error(mut s, path, e, folder)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Display proxy (LOD) for large JPEGs: full resolution is materialized from the file on demand.
+// ---------------------------------------------------------------------------------------------
+
+/// Backup of the display proxy taken before a materialize-for-output operation, so the small
+/// proxy can be restored afterwards (copy always; failed save) without re-decoding.
+struct LodBackup {
+    active: bool = false
+    pixels: Vec<u8> = []
+    lod_w: u32 = 0u32
+    lod_h: u32 = 0u32
+    orient: Orient = Orient {}
+    need_upload: bool = false
+    need_replace: bool = false
+}
+
+fn backup_lod(s: State) -> LodBackup {
+    if !s.lod { return LodBackup {} }
+    LodBackup {
+        active: true,
+        pixels: s.pixels.clone(),
+        lod_w: s.lod_w,
+        lod_h: s.lod_h,
+        orient: s.orient,
+        need_upload: s.need_upload,
+        need_replace: s.need_replace,
+    }
+}
+
+fn restore_lod(mut s: State, move b: LodBackup) {
+    if !b.active { return }
+    s.pixels = b.pixels
+    s.lod = true
+    s.lod_w = b.lod_w
+    s.lod_h = b.lod_h
+    s.orient = b.orient
+    s.need_upload = b.need_upload
+    s.need_replace = b.need_replace
+    let _ = std.mem.trim_heap()
+    touch_doc(mut s)
+}
+
+/// Replaces the display proxy with full-resolution pixels decoded from the file on disk and
+/// transformed by the pending `orient`. On success `lod` is false, `pixels` holds `img_w` x
+/// `img_h` pixels (still `orient(file)` so zooming out can demote again) and a texture replace is
+/// requested; on failure the state is left untouched.
+fn materialize_full(mut s: State) -> bool needs { std.sys.Fs, Wic } {
+    if !s.lod { return true }
+    if s.path.is_empty() { return false }
+    match load_full_from_file(s.path) {
+        .Ok(full) => {
+            let (ew, eh) = Orient.dims(s.orient, full.w, full.h)
+            if ew != s.img_w || eh != s.img_h { return false }
+            if Orient.is_identity(s.orient) {
+                s.pixels = full.pixels
+            } else {
+                let out = transform_rgba(full.w, full.h, std.Vec.view_of(full.pixels), s.orient)
+                if out.pixels.len() == 0u64 { return false }
+                s.pixels = out.pixels
+            }
+            s.lod = false
+            s.lod_w = s.img_w
+            s.lod_h = s.img_h
+            s.need_replace = !s.image.is_none()
+            s.need_upload = s.image.is_none()
+            touch_doc(mut s)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// After a save, reloads the detail level matching the current view for `path` (a low-memory proxy
+/// when zoomed out, full resolution at 100%) so a LOD document returns to its small footprint. The
+/// saved file already contains the current orientation, so `orient` is reset by the caller first.
+fn adopt_saved_view(mut s: State, path: str) needs { std.sys.Fs, Wic } {
+    let sw = s.win_w
+    let sh = stage_height(s.win_h)
+    let dw = s.img_w.to_f32()
+    let dh = s.img_h.to_f32()
+    let z = eff_zoom(s.view, dw, dh, sw, sh, s.scale)
+    match load_file_for_view(path, dw * z, dh * z, s.scale) {
+        .Ok(loaded) => {
+            let fw = if loaded.full_w > 0u32 { loaded.full_w } else { loaded.image.w }
+            let fh = if loaded.full_h > 0u32 { loaded.full_h } else { loaded.image.h }
+            let lw = loaded.image.w
+            let lh = loaded.image.h
+            if fw == s.img_w && fh == s.img_h {
+                s.pixels = loaded.image.pixels
+                s.lod = loaded.lod
+                s.lod_w = lw
+                s.lod_h = lh
+                s.orient = Orient.identity()
+                s.need_replace = !s.image.is_none()
+                s.need_upload = s.image.is_none()
+                let _ = std.mem.trim_heap()
+                touch_doc(mut s)
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Predicts the JPEG scale (1, 2, 4 or 8 eighths) `load_file_for_view` would choose for the current
+/// zoom: the stage is expressed in the file's own orientation so odd quarter-turns do not skew the
+/// fit aspect (file dims from `Orient.dims(orient, img_w, img_h)`).
+fn refine_target_scale(s: State, z: f32) -> u32 {
+    let (f_w, f_h) = Orient.dims(s.orient, s.img_w, s.img_h)
+    let fit = fit_scale(f_w.to_f32(), f_h.to_f32(), f_w.to_f32() * z, f_h.to_f32() * z, s.scale)
+    let tw_f = f_w.to_f32() * fit * s.scale
+    let th_f = f_h.to_f32() * fit * s.scale
+    let tw = if tw_f < 1.0 { 1u32 } else { std.f32.ceil(tw_f).to_u32() }
+    let th = if th_f < 1.0 { 1u32 } else { std.f32.ceil(th_f).to_u32() }
+    let twc = if tw > f_w { f_w } else { tw }
+    let thc = if th > f_h { f_h } else { th }
+    set_lod_scale(f_w, f_h, twc, thc)
+}
+
+/// Detail level the current view needs for a large JPEG, or 0 when the held level is already
+/// right. On a proxy: when zoomed in or the window grew past the proxy's resolution the next JPEG
+/// DCT scale covering the display is wanted (8 = full resolution once the display needs more than
+/// the half-scale proxy, i.e. beyond ~50% physical for big.jpg); when zoomed far back out a
+/// smaller proxy is wanted. On a full-resolution document: once the display fits comfortably
+/// inside the half-scale proxy (<= 40% with a margin) a proxy is wanted again so memory returns
+/// to the fit-view footprint. Pure: `pump_refine` debounces the load, `refine_worker` decodes it
+/// off the UI thread (applying `orient`), and `pump_refine` adopts the result in place.
+fn refine_want_scale(s: State) -> u32 {
+    if !s.has_image || s.path.is_empty() || s.img_w == 0u32 || s.img_h == 0u32 { return 0u32 }
+    if s.format != .Jpeg || s.img_w.to_u64() * s.img_h.to_u64() <= LOD_TRIGGER_PIXELS { return 0u32 }
+    let sw = s.win_w
+    let sh = stage_height(s.win_h)
+    let dw = s.img_w.to_f32()
+    let dh = s.img_h.to_f32()
+    let z = eff_zoom(s.view, dw, dh, sw, sh, s.scale)
+    let disp_w = dw * z * s.scale
+    let disp_h = dh * z * s.scale
+    let (f_w, f_h) = Orient.dims(s.orient, s.img_w, s.img_h)
+    let tw = f_w.to_f32() * z * s.scale
+    let th = f_h.to_f32() * z * s.scale
+    let want = if s.lod {
+        if s.lod_w == 0u32 || s.lod_h == 0u32 { return 0u32 }
+        let lw = s.lod_w.to_f32()
+        let lh = s.lod_h.to_f32()
+        let too_small = disp_w > lw + 0.5 || disp_h > lh + 0.5
+        let too_large = lw > 2.5 * disp_w + 8.0 || lh > 2.5 * disp_h + 8.0
+        too_small || too_large
+    } else {
+        tw <= f_w.to_f32() * 0.4 && th <= f_h.to_f32() * 0.4
+    }
+    if !want { return 0u32 }
+    // No load when the held level already is the one that would be chosen (e.g. shrinking is
+    // capped at the smallest JPEG scale, or the document is already full resolution).
+    let scale = refine_target_scale(s, z)
+    if scale == 8u32 {
+        if !s.lod { return 0u32 }
+    } else {
+        let (pfw, pfh) = jpeg_scaled_dims(f_w, f_h, scale)
+        let (pw, ph) = Orient.dims(s.orient, pfw, pfh)
+        if s.lod && pw == s.lod_w && ph == s.lod_h { return 0u32 }
+    }
+    scale
+}
+
+/// True when `res` has the shape the current document expects for its scale (guards against a
+/// file that changed on disk since it was opened).
+fn refine_result_fits(s: State, res: RefineRes) -> bool {
+    if !res.ok || res.w == 0u32 || res.h == 0u32 { return false }
+    if res.pixels.len() != res.w.to_u64() * res.h.to_u64() * 4u64 { return false }
+    let (f_w, f_h) = Orient.dims(s.orient, s.img_w, s.img_h)
+    if res.base_w != f_w || res.base_h != f_h { return false }
+    if res.scale == 8u32 {
+        return !res.lod && res.w == s.img_w && res.h == s.img_h
+    }
+    let (pfw, pfh) = jpeg_scaled_dims(f_w, f_h, res.scale)
+    let (pw, ph) = Orient.dims(s.orient, pfw, pfh)
+    res.lod && res.w == pw && res.h == ph
+}
+
+fn navigate(mut s: State, delta: i64) needs { std.sys.Fs, Wic } {
+    if s.folder.len() == 0u64 { return }
+    let ni = Folder.step_index(s.folder, delta) ?? 0u64
+    let p = Folder.path_at(s.folder, ni)
+    if p.is_empty() { return }
+    s.folder.index = .Some(ni)
+    load_and_show(mut s, p)
+}
+
+fn jump_to(mut s: State, i: u64) needs { std.sys.Fs, Wic } {
+    let n = s.folder.len()
+    if n == 0u64 || i >= n { return }
+    let p = Folder.path_at(s.folder, i)
+    s.folder.index = .Some(i)
+    load_and_show(mut s, p)
+}
+
+fn zoom_by_step(mut s: State, factor: f32) {
+    if !s.has_image { return }
+    let sw = s.win_w
+    let sh = stage_height(s.win_h)
+    let dw = s.img_w.to_f32()
+    let dh = s.img_h.to_f32()
+    s.view = zoom_by(s.view, dw, dh, sw, sh, s.scale, factor)
+}
+
+fn rotate_in_state(mut s: State, dir: Direction) {
+    if !s.has_image { return }
+    let rotated = rotate_rgba(s.lod_w, s.lod_h, std.Vec.view_of(s.pixels), dir)
+    if rotated.pixels.len() == 0u64 && s.lod_w > 0u32 && s.lod_h > 0u32 { return }
+    if rotated.w == 0u32 || rotated.h == 0u32 { return }
+    let fw = s.img_w
+    let fh = s.img_h
+    s.img_w = fh
+    s.img_h = fw
+    s.dpi = Dpi.swapped(s.dpi)
+    s.lod_w = rotated.w
+    s.lod_h = rotated.h
+    s.pixels = rotated.pixels
+    if !s.path.is_empty() {
+        s.orient = match dir {
+            .Cw => Orient.rot_cw(s.orient)
+            .Ccw => Orient.rot_ccw(s.orient)
+        }
+    }
+    s.modified = true
+    s.status = match dir {
+        .Cw => "Rotated 90° clockwise"
+        .Ccw => "Rotated 90° counter-clockwise"
+    }
+    let sw = s.win_w
+    let sh = stage_height(s.win_h)
+    s.view = on_resize(s.view, fh.to_f32(), fw.to_f32(), sw, sh, s.scale)
+    s.need_replace = !s.image.is_none()
+    s.need_upload = s.image.is_none()
+    touch_doc(mut s)
+}
+
+fn flip_in_state(mut s: State, axis: FlipAxis) {
+    if !s.has_image { return }
+    let flipped = flip_rgba(s.lod_w, s.lod_h, std.Vec.view_of(s.pixels), axis)
+    if flipped.pixels.len() == 0u64 && s.lod_w > 0u32 && s.lod_h > 0u32 { return }
+    s.pixels = flipped.pixels
+    if !s.path.is_empty() {
+        s.orient = match axis {
+            .Horizontal => Orient.flip_h(s.orient)
+            .Vertical => Orient.flip_v(s.orient)
+        }
+    }
+    s.modified = true
+    s.status = match axis {
+        .Horizontal => "Flipped horizontally"
+        .Vertical => "Flipped vertically"
+    }
+    s.need_replace = !s.image.is_none()
+    s.need_upload = s.image.is_none()
+    touch_doc(mut s)
+}
+
+/// Saves in place: rewrites the opened file (same path, same format) atomically. Non-encodable
+/// formats (AVIF, HEIC, ICO, SVG) and pasted images without a path fall back to the Save As dialog.
+fn quick_save(mut s: State) needs { std.sys.Fs, windesk.Host, Wic } {
+    if !s.has_image {
+        s.status = "Nothing to save."
+        return
+    }
+    if s.path.is_empty() || !Format.can_encode(Format.from_path(s.path)) {
+        prompt_save(mut s)
+        return
+    }
+    let was_lod = s.lod
+    let backup = backup_lod(s)
+    if was_lod && !materialize_full(mut s) {
+        s.status = "Couldn't load full resolution for ${base_name(s.path)}."
+        return
+    }
+    let copy = image.Image { w: s.img_w, h: s.img_h, pixels: s.pixels.clone() }
+    match save_file_overwrite(s.path, copy) {
+        .Ok(saved) => {
+            s.file_bytes = saved.bytes
+            s.modified = false
+            s.format = Format.from_path(s.path)
+            s.orient = Orient.identity()
+            // The encoders store no resolution metadata, so the saved file reads as 96 DPI.
+            s.dpi = Dpi {}
+            s.color = saved.color
+            let saved_name = base_name(s.path)
+            let saved_path = s.path.clone()
+            if was_lod { adopt_saved_view(mut s, saved_path) }
+            touch_doc(mut s)
+            s.status = "Saved ${saved_name} (${size_text(saved.bytes)})"
+        }
+        .Err(e) => {
+            if was_lod { restore_lod(mut s, backup) }
+            s.status = SaveError.text(e, s.path)
+        }
+    }
+}
+
+fn prompt_open(mut s: State) needs { windesk.Host, std.sys.Fs, Wic } {
+    let dir: Option<str> = if s.path.is_empty() { .None } else { .Some(parent_dir(s.path)) }
+    let opts = windesk.OpenFileOptions {
+        title: .Some("Open image"),
+        directory: dir,
+        allowed_extensions: open_extensions(),
+    }
+    match try { windesk.open_files(opts)? } {
+        .Ok(.Some(paths)) => {
+            if paths.len() > 0u64 {
+                let p = paths[0].clone()
+                load_and_show(mut s, p)
+            }
+        }
+        .Ok(.None) => {}
+        .Err(_) => { s.status = "Couldn't open the file dialog." }
+    }
+}
+
+fn prompt_save(mut s: State) needs { windesk.Host, std.sys.Fs, Wic } {
+    if !s.has_image { return }
+    let dir: Option<str> = if s.path.is_empty() { .None } else { .Some(parent_dir(s.path)) }
+    let suggested = suggested_save_name(s.path)
+    let opts = windesk.SaveFileOptions {
+        title: .Some("Save image as"),
+        directory: dir,
+        default_name: .Some(suggested),
+        allowed_extensions: save_extensions(),
+    }
+    match try { windesk.save_file(opts)? } {
+        .Ok(.Some(chosen)) => {
+            let target = ensure_encodable_ext(chosen)
+            let was_lod = s.lod
+            let backup = backup_lod(s)
+            if was_lod && !materialize_full(mut s) {
+                s.status = "Couldn't load full resolution for ${base_name(s.path)}."
+                return
+            }
+            let copy = image.Image { w: s.img_w, h: s.img_h, pixels: s.pixels.clone() }
+            match save_file(target, copy) {
+                .Ok(saved) => {
+                    let target_name = base_name(target)
+                    let folder = Folder.scan(target)
+                    s.path = target
+                    s.format = Format.from_path(s.path)
+                    s.color = saved.color
+                    s.title = title_for(s.path)
+                    s.file_bytes = saved.bytes
+                    s.modified = false
+                    s.folder = folder
+                    s.orient = Orient.identity()
+                    s.dpi = Dpi {}
+                    let saved_path = s.path.clone()
+                    if was_lod { adopt_saved_view(mut s, saved_path) }
+                    touch_doc(mut s)
+                    s.status = "Saved ${target_name} (${size_text(saved.bytes)})"
+                }
+                .Err(e) => {
+                    if was_lod { restore_lod(mut s, backup) }
+                    s.status = SaveError.text(e, target)
+                }
+            }
+        }
+        .Ok(.None) => {}
+        .Err(_) => { s.status = "Couldn't open the save dialog." }
+    }
+}
+
+fn copy_to_clipboard(mut s: State) needs { windesk.Host, std.sys.Fs, Wic } {
+    if !s.has_image { return }
+    let was_lod = s.lod
+    let backup = backup_lod(s)
+    if was_lod && !materialize_full(mut s) {
+        s.status = "Couldn't load full resolution for ${base_name(s.path)}."
+        return
+    }
+    let copy = image.Image { w: s.img_w, h: s.img_h, pixels: s.pixels.clone() }
+    match encode_png(copy) {
+        .Ok(png) => match try { windesk.clipboard_write_png(png)? } {
+            .Ok(_) => { s.status = "Copied image to clipboard" }
+            .Err(_) => { s.status = "Couldn't copy to the clipboard." }
+        }
+        .Err(_) => { s.status = "Couldn't encode the image." }
+    }
+    if was_lod { restore_lod(mut s, backup) }
+}
+
+fn paste_from_clipboard(mut s: State) needs { windesk.Host, Wic } {
+    match try { windesk.clipboard_read_png()? } {
+        .Ok(.Some(png)) => {
+            match load_bytes(png.view_of()) {
+                .Ok(loaded) => apply_pasted(mut s, loaded)
+                .Err(e) => { s.status = LoadError.text(e, "clipboard") }
+            }
+        }
+        .Ok(.None) => { s.status = "Clipboard has no image." }
+        .Err(_) => { s.status = "Couldn't read the clipboard." }
+    }
+}
+
+/// Handles one UI message. Runs inside the Runner's update closure, so it may use host services.
+fn handle_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, Wic, windesk.Host } {
+    match msg {
+        .Quit => cmds.quit()
+        .Resized { w, h, scale } => {
+            s.win_w = w
+            s.win_h = h
+            if scale > 0.0 { s.scale = scale }
+            if s.has_image {
+                let sw = w
+                let sh = stage_height(h)
+                s.view = on_resize(s.view, s.img_w.to_f32(), s.img_h.to_f32(), sw, sh, s.scale)
+                note_view(mut s)
+            }
+        }
+        .Prev => navigate(mut s, -1i64)
+        .Next => navigate(mut s, 1i64)
+        .First => jump_to(mut s, 0u64)
+        .Last => {
+            let n = s.folder.len()
+            if n > 0u64 { jump_to(mut s, n - 1u64) }
+        }
+        .ZoomIn => {
+            if s.has_image {
+                zoom_by_step(mut s, ZOOM_STEP)
+                note_view(mut s)
+            }
+        }
+        .ZoomOut => {
+            if s.has_image {
+                zoom_by_step(mut s, 1.0 / ZOOM_STEP)
+                note_view(mut s)
+            }
+        }
+        .Fit => {
+            if s.has_image {
+                s.view = fit_view()
+                s.status = ""
+                note_view(mut s)
+            }
+        }
+        .Actual => {
+            if s.has_image {
+                s.view = actual_view(s.scale)
+                s.status = ""
+                note_view(mut s)
+            }
+        }
+        .RotateCw => rotate_in_state(mut s, .Cw)
+        .RotateCcw => rotate_in_state(mut s, .Ccw)
+        .FlipHorizontal => flip_in_state(mut s, .Horizontal)
+        .FlipVertical => flip_in_state(mut s, .Vertical)
+        .ToggleFullscreen => {
+            s.fullscreen = !s.fullscreen
+            cmds.fullscreen()
+            s.status = if s.fullscreen { "Fullscreen — press F or Esc to exit" } else { "" }
+        }
+        .OpenDialog => prompt_open(mut s)
+        .Save => quick_save(mut s)
+        .SaveAsDialog => prompt_save(mut s)
+        .CopyImage => copy_to_clipboard(mut s)
+        .PasteImage => paste_from_clipboard(mut s)
+        .ToggleInfo => {
+            s.show_info = !s.show_info
+            s.status = ""
+        }
+        .Escape => {
+            if s.fullscreen {
+                s.fullscreen = false
+                cmds.fullscreen()
+                s.status = ""
+            } else if s.show_info {
+                s.show_info = false
+            } else if !s.status.is_empty() {
+                s.status = ""
+            } else {
+                cmds.quit()
+            }
+        }
+        .PointerDown { x, y, clicks } => {
+            if clicks >= 2u32 {
+                if s.has_image {
+                    s.view = toggle_1to1(s.view, s.scale)
+                    s.dragging = false
+                    s.status = ""
+                    note_view(mut s)
+                }
+            } else if s.has_image {
+                s.dragging = true
+                s.drag_x = x
+                s.drag_y = y
+            }
+        }
+        .PointerMove { x, y } => {
+            if s.dragging && s.has_image {
+                let dx = x - s.drag_x
+                let dy = y - s.drag_y
+                s.drag_x = x
+                s.drag_y = y
+                if dx != 0.0 || dy != 0.0 {
+                    let sw = s.win_w
+                    let sh = stage_height(s.win_h)
+                    let dw = s.img_w.to_f32()
+                    let dh = s.img_h.to_f32()
+                    let z = eff_zoom(s.view, dw, dh, sw, sh, s.scale)
+                    if pan_limit(z, dw, sw) > 0.0 || pan_limit(z, dh, sh) > 0.0 {
+                        s.view = pan_by(s.view, dw, dh, sw, sh, s.scale, dx, dy)
+                    }
+                }
+            }
+        }
+        .PointerUp => { s.dragging = false }
+        .Wheel { x, y, dx, dy, precise } => {
+            let _ = dx
+            if s.has_image && dy != 0.0 {
+                let sw = s.win_w
+                let sh = stage_height(s.win_h)
+                let dw = s.img_w.to_f32()
+                let dh = s.img_h.to_f32()
+                let f = wheel_factor(dy, precise)
+                if f != 1.0 {
+                    let cx = x - sw * 0.5
+                    let cy = y - sh * 0.5
+                    s.view = zoom_by_at(s.view, dw, dh, sw, sh, s.scale, f, cx, cy)
+                    note_view(mut s)
+                }
+            }
+        }
+        .RefineTick => {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runner shell and stage input.
+// ---------------------------------------------------------------------------------------------
+
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, s.title, 1080.0, 720.0)
+    sh.on_close(.Quit)
+    sh.on_change { info => Msg.Resized { w: info.w, h: info.h, scale: info.scale } }
+    // Refine pump timers (wake the poll so the loop body can run pump_refine): poll for the
+    // worker's result while a decode is in flight, or wake at the debounce deadline when a detail
+    // level change is pending. Omitting a declaration prunes that timer, so idle costs nothing.
+    if s.has_image {
+        if s.refine_busy {
+            sh.every("refine-poll", std.time.Duration { ns: REFINE_POLL_NS.to_i64() }, Msg.RefineTick)
+        } else if s.refine_want != 0u32 && s.refine_deadline_ns != 0u64 {
+            sh.at("refine-due", s.refine_deadline_ns, Msg.RefineTick)
+        }
+    }
+}
+
+fn stage_input(move ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Down { button: ui.Button.Left, clicks } => {
+            .Send(Msg.PointerDown { x: ev.x, y: ev.y, clicks })
+        }
+        .Move => .Send(Msg.PointerMove { x: ev.x, y: ev.y }),
+        .Up { button: ui.Button.Left } => .Send(Msg.PointerUp),
+        .Cancel => .Send(Msg.PointerUp),
+        .Wheel { dx, dy, precise } => .Send(Msg.Wheel { x: ev.x, y: ev.y, dx, dy, precise }),
+        _ => .Pass
+    }
+}
+
+/// Binds a letter so plain presses (lowercase, or caps lock uppercase) send `plain_msg` and
+/// shifted presses send `shift_msg`. Shift+letter arrives as the uppercase scalar with shift set;
+/// caps lock delivers uppercase without shift; some hosts deliver lowercase with shift set.
+fn bind_letter_shift(mut v: ui.View<Msg>, lower: u32, plain_msg: Msg, shift_msg: Msg) {
+    let upper = lower - 32u32
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(ui.KeyIn.Char { ch: lower }, plain, plain_msg)
+    v.key(ui.KeyIn.Char { ch: upper }, plain, plain_msg)
+    v.key(ui.KeyIn.Char { ch: upper }, shift, shift_msg)
+    v.key(ui.KeyIn.Char { ch: lower }, shift, shift_msg)
+}
+
+fn bind_keys(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    v.key(ui.KeyIn.Escape, plain, Msg.Escape)
+    v.key(ui.KeyIn.Left, plain, Msg.Prev)
+    v.key(ui.KeyIn.Right, plain, Msg.Next)
+    v.key(ui.KeyIn.Backspace, plain, Msg.Prev)
+    v.key(ui.KeyIn.Space, plain, Msg.Next)
+    v.key(ui.KeyIn.PageUp, plain, Msg.Prev)
+    v.key(ui.KeyIn.PageDown, plain, Msg.Next)
+    v.key(ui.KeyIn.Home, plain, Msg.First)
+    v.key(ui.KeyIn.End, plain, Msg.Last)
+    v.key(ui.KeyIn.F { n: 11u8 }, plain, Msg.ToggleFullscreen)
+    // Rotate: R clockwise, Shift+R counter-clockwise. Flip: H horizontal, Shift+H vertical.
+    bind_letter_shift(mut v, 'r', Msg.RotateCw, Msg.RotateCcw)
+    bind_letter_shift(mut v, 'h', Msg.FlipHorizontal, Msg.FlipVertical)
+    // Save: S / Ctrl+S overwrite the opened file in place; Shift+S / Ctrl+Shift+S = Save As.
+    v.key(ui.KeyIn.Char { ch: 's' }, plain, Msg.Save)
+    v.key(ui.KeyIn.Char { ch: 'S' }, plain, Msg.Save)
+    v.key(ui.KeyIn.Char { ch: 'S' }, shift, Msg.SaveAsDialog)
+    v.key(ui.KeyIn.Char { ch: 's' }, shift, Msg.SaveAsDialog)
+    v.key(ui.KeyIn.Char { ch: 's' }, cmd, Msg.Save)
+    v.key(ui.KeyIn.Char { ch: 'S' }, cmd, Msg.Save)
+    v.key(ui.KeyIn.Char { ch: 'S' }, cmd_shift, Msg.SaveAsDialog)
+    v.key(ui.KeyIn.Char { ch: 's' }, cmd_shift, Msg.SaveAsDialog)
+    v.key(ui.KeyIn.Char { ch: '0' }, plain, Msg.Fit)
+    v.key(ui.KeyIn.Char { ch: '1' }, plain, Msg.Actual)
+    v.key(ui.KeyIn.Char { ch: '+' }, plain, Msg.ZoomIn)
+    v.key(ui.KeyIn.Char { ch: '+' }, shift, Msg.ZoomIn)
+    v.key(ui.KeyIn.Char { ch: '=' }, plain, Msg.ZoomIn)
+    v.key(ui.KeyIn.Char { ch: '=' }, shift, Msg.ZoomIn)
+    v.key(ui.KeyIn.Char { ch: '-' }, plain, Msg.ZoomOut)
+    v.key(ui.KeyIn.Char { ch: '-' }, shift, Msg.ZoomOut)
+    v.key(ui.KeyIn.Char { ch: 'o' }, plain, Msg.OpenDialog)
+    v.key(ui.KeyIn.Char { ch: 'o' }, cmd, Msg.OpenDialog)
+    v.key(ui.KeyIn.Char { ch: 'c' }, plain, Msg.CopyImage)
+    v.key(ui.KeyIn.Char { ch: 'c' }, cmd, Msg.CopyImage)
+    v.key(ui.KeyIn.Char { ch: 'v' }, plain, Msg.PasteImage)
+    v.key(ui.KeyIn.Char { ch: 'v' }, cmd, Msg.PasteImage)
+    v.key(ui.KeyIn.Char { ch: 'i' }, plain, Msg.ToggleInfo)
+    v.key(ui.KeyIn.Char { ch: 'f' }, plain, Msg.ToggleFullscreen)
+    v.key(ui.KeyIn.Char { ch: 'F' }, plain, Msg.ToggleFullscreen)
+    v.key(ui.KeyIn.Char { ch: 'F' }, shift, Msg.ToggleFullscreen)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing.
+// ---------------------------------------------------------------------------------------------
+
+fn zoom_label(s: State) -> str {
+    if !s.has_image { return "-" }
+    let sw = s.win_w
+    let sh = stage_height(s.win_h)
+    let z = eff_zoom(s.view, s.img_w.to_f32(), s.img_h.to_f32(), sw, sh, s.scale)
+    pct_text(z, s.scale)
+}
+
+fn draw_toolbar(s: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let bar_style = v.style(ui.Style { bg: .Some(theme.surface), border: .Some(theme.border), border_w: 1.0 })
+    let btn = v.style(ui.Style {
+        bg: .Some(theme.surface),
+        hover_bg: .Some(theme.border),
+        pressed_bg: .Some(theme.accent),
+        border: .Some(theme.border),
+        border_w: 1.0,
+        radius: 6.0,
+        color: .Some(theme.text),
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+    })
+    v.row("toolbar", ui.Box {
+        style: bar_style,
+        w: .Fill,
+        h: .Fixed { pt: TOOLBAR_H },
+        align: .Center,
+        gap: 6.0,
+        pad: ui.Insets.xy(10.0, 0.0),
+    }) { mut v =>
+        v.button_styled("tb-open", "Open", btn, Msg.OpenDialog)
+        v.button_styled("tb-prev", "Prev", btn, Msg.Prev)
+        v.button_styled("tb-next", "Next", btn, Msg.Next)
+        v.spacer("tb-gap1", .Fixed { pt: 8.0 }, .Hug)
+        v.button_styled("tb-fit", "Fit", btn, Msg.Fit)
+        v.button_styled("tb-actual", "1:1", btn, Msg.Actual)
+        v.spacer("tb-gap2", .Fixed { pt: 8.0 }, .Hug)
+        icon_button(mut v, "tb-rotcw", "Rotate clockwise", .RotateCw, btn, theme.text, Msg.RotateCw)
+        icon_button(mut v, "tb-rotccw", "Rotate counter-clockwise", .RotateCcw, btn, theme.text, Msg.RotateCcw)
+        v.button_styled("tb-fliph", "Flip H", btn, Msg.FlipHorizontal)
+        v.button_styled("tb-flipv", "Flip V", btn, Msg.FlipVertical)
+        v.spacer("tb-grow", .Fill, .Hug)
+        v.button_styled("tb-copy", "Copy", btn, Msg.CopyImage)
+        v.button_styled("tb-paste", "Paste", btn, Msg.PasteImage)
+        v.button_styled("tb-save", "Save", btn, Msg.Save)
+        v.button_styled("tb-saveas", "Save As", btn, Msg.SaveAsDialog)
+        v.button_styled("tb-info", "Info", btn, Msg.ToggleInfo)
+    }
+}
+
+/// Positions the image inside the clipped stage using only non-negative padding and column
+/// alignment/justify (a Stack ignores `align`/`justify`, columns honour both):
+/// - horizontal, in the `hpos` column: x >= 0 uses `align: Start` + `pad.left = x`; x < 0 with
+///   the right edge still inside uses `align: End` + `pad.right = sw - iw - x`; a zoomed-in image
+///   covering the full width uses an `(iw + x)` wide column with `align: End` (a negative offset).
+/// - vertical, in the outer `pos` column: y >= 0 uses `justify: Start` + `pad.top = y`; y < 0
+///   uses an `(ih + y)` tall column with `justify: End`, whose negative slack places the image at y.
+fn draw_image_positioned(s: State, sw: f32, sh: f32, mut v: ui.View<Msg>) {
+    let dw = s.img_w.to_f32()
+    let dh = s.img_h.to_f32()
+    if dw <= 0.0 || dh <= 0.0 || sh <= 0.0 { return }
+    let zoom = eff_zoom(s.view, dw, dh, sw, sh, s.scale)
+    let iw = dw * zoom
+    let ih = dh * zoom
+    if !(iw > 0.0) || !(ih > 0.0) { return }
+    let x = (sw - iw) * 0.5 + (if s.view.fit { 0.0 } else { s.view.ox })
+    let y = (sh - ih) * 0.5 + (if s.view.fit { 0.0 } else { s.view.oy })
+
+    let h_align = ui.Align.Start
+    let h_pad = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    let hw = sw
+    if x >= 0.0 {
+        h_pad.left = x
+    } else if x + iw <= sw {
+        h_align = .End
+        h_pad.right = sw - iw - x
+    } else {
+        hw = iw + x
+        if hw < 1.0 { return }
+        h_align = .End
+    }
+
+    let justify = ui.Justify.Start
+    let v_pad = ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    let height = ui.Sizing.Fill
+    if y < 0.0 {
+        let hh = ih + y
+        if hh < 1.0 { return }
+        justify = .End
+        height = .Fixed { pt: hh }
+    } else {
+        v_pad.top = y
+    }
+
+    v.col("pos", ui.Box { w: .Fill, h: height, align: .Start, justify, pad: v_pad }) { mut v =>
+        v.col("hpos", ui.Box {
+            w: .Fixed { pt: hw },
+            h: .Fixed { pt: ih },
+            align: h_align,
+            justify: .Start,
+            pad: h_pad,
+        }) { mut v =>
+            v.image("pic", ui.Size { w: iw, h: ih }, s.image)
+        }
+    }
+}
+
+fn draw_info(s: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style {
+        bg: .Some(theme.surface),
+        border: .Some(theme.border),
+        border_w: 1.0,
+        radius: 8.0,
+    })
+    let title_st = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let line_st = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let name = if s.path.is_empty() { "clipboard.png" } else { base_name(s.path) }
+    let sw = s.win_w
+    let sh = stage_height(s.win_h)
+    let z = eff_zoom(s.view, s.img_w.to_f32(), s.img_h.to_f32(), sw, sh, s.scale)
+    let pct = pct_text(z, s.scale)
+    let dims = "${s.img_w} × ${s.img_h} px · ${Format.name(s.format)} · ${size_text(s.file_bytes)}"
+    let state_note = if s.modified { "modified" } else { "original" }
+    let res_note = if s.lod { " · preview" } else { "" }
+    let view_line = "${pct} · ${state_note}${res_note}"
+    let pos_line = if s.folder.len() > 0u64 { "File ${s.folder.position_text()}" } else { "Pasted image" }
+    v.col("info-slot", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Start,
+        justify: .Start,
+        pad: ui.Insets.xy(12.0, 12.0),
+    }) { mut v =>
+        v.col("info-panel", ui.Box {
+            style: panel,
+            w: .Hug,
+            h: .Hug,
+            gap: 4.0,
+            align: .Start,
+            pad: ui.Insets.all(10.0),
+        }) { mut v =>
+            v.text("info-name", name, title_st)
+            v.text("info-dims", dims, line_st)
+            v.text("info-view", view_line, line_st)
+            v.text("info-pos", pos_line, line_st)
+        }
+    }
+}
+
+fn draw_center_message(text: str, theme: ui.Theme, is_error: bool, sw: f32, mut v: ui.View<Msg>) {
+    let ink = if is_error { theme.text } else { theme.muted }
+    let st = v.style(ui.Style {
+        color: .Some(ink),
+        font: ui.Font.sized(15.0, ui.FACE_REGULAR),
+        text_align: .Some(ui.TextAlign.Center),
+    })
+    let wrap_w = if sw > 260.0 { sw - 120.0 } else if sw > 80.0 { sw - 40.0 } else { 40.0 }
+    v.col("msg-slot", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        pad: ui.Insets.all(24.0),
+    }) { mut v =>
+        v.text_box("msg", text, .Fixed { pt: wrap_w }, .Hug, st)
+    }
+}
+
+fn draw_toast(text: str, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let panel = v.style(ui.Style {
+        bg: .Some(theme.surface),
+        border: .Some(theme.border),
+        border_w: 1.0,
+        radius: 10.0,
+    })
+    let st = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    v.col("toast-slot", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .End,
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 18.0 },
+    }) { mut v =>
+        v.col("toast", ui.Box {
+            style: panel,
+            w: .Hug,
+            h: .Hug,
+            align: .Center,
+            pad: ui.Insets.xy(14.0, 8.0),
+        }) { mut v =>
+            v.text("toast-text", text, st)
+        }
+    }
+}
+
+/// Start-screen hint shown when no image is open: centered lines (each hugged and centered by the
+/// column) so the shortcuts stay readable and current.
+fn draw_home_hint(theme: ui.Theme, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+    v.col("msg-slot", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        align: .Center,
+        justify: .Center,
+        gap: 6.0,
+        pad: ui.Insets.all(24.0),
+    }) { mut v =>
+        v.text("hint-title", "Open an image with O or the Open button.", st)
+        v.text("hint-keys1", "Left/Right: previous/next · R / Shift+R: rotate CW/CCW · H / Shift+H: flip H/V", st)
+        v.text("hint-keys2", "+/- or mouse wheel: zoom (wheel zooms at the pointer) · 0: fit · 1: 100% · F: fullscreen · I: info", st)
+        v.text("hint-keys3", "S: save · Shift+S: save as · C: copy · V: paste", st)
+    }
+}
+
+fn draw_stage(s: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let stage_bg = ui.Color.from_rgb(0x0b0b0du32, 1.0)
+    let stage_style = v.style(ui.Style { bg: .Some(stage_bg), clip_children: true })
+    let sw = s.win_w
+    let sh = stage_height(s.win_h)
+    v.stack("stage", ui.Box { style: stage_style, w: .Fill, h: .Fill }) { mut v =>
+        if s.has_image && !s.image.is_none() {
+            draw_image_positioned(s, sw, sh, mut v)
+        }
+        if s.has_image && s.show_info {
+            draw_info(s, theme, mut v)
+        }
+        if s.has_error {
+            draw_center_message(s.error_text, theme, true, sw, mut v)
+        } else if !s.has_image {
+            draw_home_hint(theme, mut v)
+        }
+        if !s.status.is_empty() {
+            draw_toast(s.status, theme, mut v)
+        }
+    }
+    v.on_input(|move ev| stage_input(move ev))
+}
+
+/// Physical document size: pixels / DPI, one decimal per axis (e.g. `46.0 × 9.0 in`).
+fn inches_text(w: u32, h: u32, dpi: Dpi) -> str {
+    let (win, hin) = size_inches(w, h, dpi)
+    "${tenths(win)} × ${tenths(hin)} in"
+}
+
+/// Bottom status bar: file name / file type / color type / size / dimensions / physical size in
+/// inches on the left, folder position centered, and the zoom controls on the right. Three
+/// full-width rows overlap in a stack so left, center and right align independently of their
+/// content widths.
+fn draw_footer(s: State, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let bar_style = v.style(ui.Style { bg: .Some(theme.surface), border: .Some(theme.border), border_w: 1.0 })
+    let btn = v.style(ui.Style {
+        bg: .Some(theme.surface),
+        hover_bg: .Some(theme.border),
+        pressed_bg: .Some(theme.accent),
+        border: .Some(theme.border),
+        border_w: 1.0,
+        radius: 6.0,
+        color: .Some(theme.text),
+        pad: ui.Insets.xy(8.0, 3.0),
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
+    })
+    let name_st = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+    let dim_st = v.style(ui.Style { color: .Some(theme.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let zoom_st = v.style(ui.Style { color: .Some(theme.text), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+    let name = if !s.path.is_empty() {
+        base_name(s.path)
+    } else if s.has_image {
+        "clipboard.png"
+    } else {
+        "No image"
+    }
+    let fmt = if s.has_image { Format.name(s.format) } else { "—" }
+    let color = if s.has_image { ColorType.name(s.color) } else { "—" }
+    let size = if s.has_image { size_text(s.file_bytes) } else { "—" }
+    let dims = if s.has_image { "${s.img_w} × ${s.img_h} px" } else { "—" }
+    let in_size = if s.has_image { inches_text(s.img_w, s.img_h, s.dpi) } else { "—" }
+    let left_pad = ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    let right_pad = ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 }
+    v.stack("footer", ui.Box { style: bar_style, w: .Fill, h: .Fixed { pt: FOOTER_H } }) { mut v =>
+        v.row("ft-left", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .Start,
+            gap: 12.0,
+            pad: left_pad,
+        }) { mut v =>
+            v.text("ft-name", name, name_st)
+            v.text("ft-format", fmt, dim_st)
+            v.text("ft-color", color, dim_st)
+            v.text("ft-size", size, dim_st)
+            v.text("ft-dims", dims, dim_st)
+            v.text("ft-inches", in_size, dim_st)
+        }
+        v.row("ft-mid", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("ft-pos", s.folder.position_text(), dim_st)
+        }
+        v.row("ft-right", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            align: .Center,
+            justify: .End,
+            gap: 6.0,
+            pad: right_pad,
+        }) { mut v =>
+            v.button_styled("ft-zout", "-", btn, Msg.ZoomOut)
+            v.text("ft-zoom", zoom_label(s), zoom_st)
+            v.button_styled("ft-zin", "+", btn, Msg.ZoomIn)
+        }
+    }
+}
+
+fn draw(_w: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    bind_keys(mut v)
+    let root = v.style(ui.Style { bg: .Some(theme.bg) })
+    v.col("root", ui.Box { style: root, w: .Fill, h: .Fill }) { mut v =>
+        draw_toolbar(s, theme, mut v)
+        draw_stage(s, theme, mut v)
+        draw_footer(s, theme, mut v)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runner loop: effects that need the GPU window, and background refine results, are drained
+// between turns.
+// ---------------------------------------------------------------------------------------------
+
+/// Refine pump, run in the Runner loop body between turns (never blocks): adopts or discards
+/// finished background decodes, restarts the debounce on view changes and hands the debounced
+/// request to the worker thread. All decoding happens in `refine_worker` (refine.blood), so zoom
+/// input is never held up by a level change; the old level stays on screen until the new one lands.
+fn pump_refine(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    mut s: State,
+    req_ch: std.sync.Channel<RefineReq>,
+    res_ch: std.sync.Channel<RefineRes>,
+) needs { ui.WindowHost } {
+    // 1. Take every finished result: adopt it only if it still fits the current document,
+    //    orientation and wanted level; anything stale is dropped (the worker finishes in order).
+    loop {
+        let got = res_ch.try_recv()
+        let res = match got {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        s.refine_busy = false
+        if res.gen != s.doc_gen { continue }
+        let wanted = refine_want_scale(s)
+        if wanted == 0u32 || res.scale != wanted { continue }
+        if !refine_result_fits(s, res) {
+            s.status = "Couldn't load detail for ${base_name(s.path)}."
+            continue
+        }
+        s.pixels = res.pixels
+        s.lod = res.lod
+        s.lod_w = res.w
+        s.lod_h = res.h
+        s.need_replace = !s.image.is_none()
+        s.need_upload = s.image.is_none()
+        // Return the dropped proxy/full pages to the OS.
+        let _ = std.mem.trim_heap()
+        r.invalidate(ui.app.MAIN)
+    }
+    // 2. Debounce the next level change for the current view; once the view has been idle for
+    //    REFINE_DEBOUNCE_NS the shell timer `refine-due` wakes the loop and the request is sent.
+    //    `(refine_view, refine_want)` is the budget for the current view: an armed deadline
+    //    (refine_deadline_ns != 0) fires once when reached; after sending, or when a load for
+    //    this view failed, the deadline stays 0 so nothing retries until the view changes.
+    let now = r.now_ns()
+    let want = refine_want_scale(s)
+    if s.has_image && want != 0u32 && !s.refine_busy {
+        let same = s.refine_view == s.view_gen && s.refine_want == want
+        if !same {
+            s.refine_view = s.view_gen
+            s.refine_want = want
+            s.refine_deadline_ns = now + REFINE_DEBOUNCE_NS
+        } else if s.refine_deadline_ns != 0u64 && now >= s.refine_deadline_ns {
+            let req = RefineReq { path: s.path.clone(), scale: want, orient: s.orient, gen: s.doc_gen }
+            match req_ch.try_send(req) {
+                .Ok(_) => {
+                    s.refine_busy = true
+                    s.refine_deadline_ns = 0u64
+                }
+                .Err(_) => {}
+            }
+        }
+    } else if !s.refine_busy && (s.refine_want != 0u32 || s.refine_deadline_ns != 0u64) {
+        s.refine_want = 0u32
+        s.refine_deadline_ns = 0u64
+        s.refine_view = s.view_gen
+    }
+}
+
+fn drain_gpu(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
+    if s.need_release {
+        let old = s.image
+        s.image = ui.ImageId.none()
+        s.need_release = false
+        if !old.is_none() {
+            let _ = r.with_window(ui.app.MAIN, |mut w| { w.release_image(old) })
+            r.invalidate(ui.app.MAIN)
+        }
+    }
+    if s.need_upload || s.need_replace {
+        let ww = s.lod_w.to_u64()
+        let hh = s.lod_h.to_u64()
+        let need = ww * hh * 4u64
+        let has_px = ww > 0u64 && hh > 0u64 && s.pixels.len() == need
+        let replace = s.need_replace && !s.image.is_none()
+        s.need_upload = false
+        s.need_replace = false
+        if has_px {
+            let px: [u8] = std.Vec.view_of(s.pixels)
+            let got: ui.ImageId = ui.ImageId.none()
+            let ok = if replace {
+                r.with_window(ui.app.MAIN, |mut w| { got = w.replace_image(s.image, px, ww, hh) })
+            } else {
+                r.with_window(ui.app.MAIN, |mut w| { got = w.upload_image(px, ww, hh) })
+            }
+            let uploaded = ok && !got.is_none()
+            if !uploaded && ok && replace {
+                // Replace failed (slot lost): allocate a fresh texture instead.
+                let got2: ui.ImageId = ui.ImageId.none()
+                let ok2 = r.with_window(ui.app.MAIN, |mut w| { got2 = w.upload_image(px, ww, hh) })
+                if ok2 && !got2.is_none() {
+                    s.image = got2
+                    uploaded = true
+                }
+            } else if uploaded {
+                s.image = got
+            }
+            if uploaded {
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+    }
+}
+
+fn print_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn print_help() needs { std.sys.Stdio } {
+    print_out("imgv — fast image viewer\n")
+    print_out("\n")
+    print_out("Usage: imgv [options] [file]\n")
+    print_out("\n")
+    print_out("Options:\n")
+    print_out("  -h, --help      Show this help\n")
+    print_out("  -V, --version   Show the version\n")
+    print_out("\n")
+    print_out("Formats: PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF, SVG, ICO,\n")
+    print_out("         AVIF and HEIC (via the Windows Imaging Component codecs).\n")
+    print_out("\n")
+    print_out("Keys: Left/Right prev/next · Home/End first/last · R / Shift+R rotate CW/CCW\n")
+    print_out("      H / Shift+H flip horizontal/vertical · mouse wheel zooms at the pointer\n")
+    print_out("      +/- zoom · 0 fit · 1 100% · F/F11 fullscreen · O open\n")
+    print_out("      S / Ctrl+S save (overwrite) · Shift+S / Ctrl+Shift+S save as\n")
+    print_out("      C copy · V paste · I info · Esc exit fullscreen/close\n")
+}
+
+/// Runs the viewer with the arguments in `std.os.args()`. Returns the process exit code.
+pub fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, windesk.Host, Wic, std.tasks.Tasks } {
+    let args = std.os.args()
+    let open_arg = ""
+    let show_help = false
+    let show_version = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            show_help = true
+        } else if a == "--version" || a == "-V" {
+            show_version = true
+        } else if open_arg.is_empty() && !a.starts_with("-") {
+            open_arg = a.clone()
+        }
+        i += 1u64
+    }
+    if show_help {
+        print_help()
+        return 0u8
+    }
+    if show_version {
+        print_out("imgv 0.1.0\n")
+        return 0u8
+    }
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let state = State {}
+    if !open_arg.is_empty() {
+        load_and_show(mut state, open_arg)
+    }
+    // Background refine worker for large JPEGs: `req_ch` carries requests to it and `res_ch`
+    // carries finished levels back; the loop body pumps both between Runner turns. Closing
+    // `req_ch` stops the worker at exit (the scope joins its task).
+    let req_ch = std.sync.Channel.new<RefineReq>(1u64)
+    let res_ch = std.sync.Channel.new<RefineRes>(4u64)
+    let saw_open = false
+    let turns = 0u64
+    let code = scope {
+        let worker: std.tasks.Task<u32, std.tasks.NoError> = fork {
+            refine_worker(req_ch, res_ch)
+        }
+        while r.next(mut state, shell, draw, |mut s, move msg, mut cmds| { handle_msg(mut s, move msg, mut cmds) }) {
+            turns += 1u64
+            if r.is_open(ui.app.MAIN) { saw_open = true }
+            pump_refine(mut r, mut state, req_ch, res_ch)
+            drain_gpu(mut r, mut state)
+            if turns > 20_000_000u64 { break }
+        }
+        std.sync.Channel.close(req_ch)
+        let _ = std.tasks.Task.join<u32, std.tasks.NoError>(move worker)
+        std.sync.Channel.release<RefineReq>(move req_ch)
+        if saw_open { 0u8 } else { 2u8 }
+    }
+    std.sync.Channel.release<RefineRes>(move res_ch)
+    code
+}

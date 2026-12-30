@@ -1,0 +1,1519 @@
+namespace imgv_tests
+
+priv fn dpi_near(a: f64, b: f64) -> bool {
+    let d = a - b
+    let abs = if d < 0.0 { 0.0 - d } else { d }
+    abs < 0.001
+}
+
+priv fn is_default(d: imgv.Dpi) -> bool {
+    dpi_near(d.x, 96.0) && dpi_near(d.y, 96.0)
+}
+
+priv fn assert_default(data: [u8], f: imgv.Format) {
+    let d = imgv.read_dpi(data, f)
+    assert is_default(d)
+}
+
+priv fn sample_image() -> image.Image {
+    image.Image { w: 2u32, h: 2u32, pixels: std.Vec.filled(16u64, 128u8) }
+}
+
+// --- Synthetic byte builders ----------------------------------------------------------------
+
+priv fn push_ordered_u16(mut b: std.bytes.Bytes, little: bool, v: u16) {
+    if little { b.push_u16_le(v) } else { b.push_u16_be(v) }
+}
+
+priv fn push_ordered_u32(mut b: std.bytes.Bytes, little: bool, v: u32) {
+    if little { b.push_u32_le(v) } else { b.push_u32_be(v) }
+}
+
+/// Classic TIFF (8-byte header, IFD0 at 8) with tags 282, 283 (RATIONAL, count 1) and 296.
+priv fn build_tiff(little: bool, x_num: u32, x_den: u32, y_num: u32, y_den: u32, unit: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(80u64)
+    if little { b.push_bytes(b"II") } else { b.push_bytes(b"MM") }
+    push_ordered_u16(mut b, little, 42u16)
+    push_ordered_u32(mut b, little, 8u32)
+    push_ordered_u16(mut b, little, 3u16)
+    // 282 XResolution: offset 50.
+    push_ordered_u16(mut b, little, 282u16)
+    push_ordered_u16(mut b, little, 5u16)
+    push_ordered_u32(mut b, little, 1u32)
+    push_ordered_u32(mut b, little, 50u32)
+    // 283 YResolution: offset 58.
+    push_ordered_u16(mut b, little, 283u16)
+    push_ordered_u16(mut b, little, 5u16)
+    push_ordered_u32(mut b, little, 1u32)
+    push_ordered_u32(mut b, little, 58u32)
+    // 296 ResolutionUnit: SHORT value in the first two bytes of the value field.
+    push_ordered_u16(mut b, little, 296u16)
+    push_ordered_u16(mut b, little, 3u16)
+    push_ordered_u32(mut b, little, 1u32)
+    push_ordered_u16(mut b, little, unit)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    push_ordered_u32(mut b, little, 0u32)
+    push_ordered_u32(mut b, little, x_num)
+    push_ordered_u32(mut b, little, x_den)
+    push_ordered_u32(mut b, little, y_num)
+    push_ordered_u32(mut b, little, y_den)
+    b.into_vec()
+}
+
+priv fn build_png_with_phys(x: u32, y: u32, unit: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(80u64)
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    // IHDR: 13-byte payload (contents are irrelevant to the DPI walk).
+    b.push_u32_be(13u32)
+    b.push_bytes(b"IHDR")
+    b.push_bytes(b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00")
+    b.push_u32_be(0u32)
+    // pHYs: 9-byte payload + CRC.
+    b.push_u32_be(9u32)
+    b.push_bytes(b"pHYs")
+    b.push_u32_be(x)
+    b.push_u32_be(y)
+    b.push_byte(unit)
+    b.push_u32_be(0u32)
+    // IEND
+    b.push_u32_be(0u32)
+    b.push_bytes(b"IEND")
+    b.push_u32_be(0u32)
+    b.into_vec()
+}
+
+priv fn build_png_text_then_phys(x: u32, y: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    // tEXt chunk with 5 payload bytes + CRC.
+    b.push_u32_be(5u32)
+    b.push_bytes(b"tEXt")
+    b.push_bytes(b"hello")
+    b.push_u32_be(0u32)
+    b.push_u32_be(9u32)
+    b.push_bytes(b"pHYs")
+    b.push_u32_be(x)
+    b.push_u32_be(y)
+    b.push_byte(1u8)
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_bytes(b"IEND")
+    b.push_u32_be(0u32)
+    b.into_vec()
+}
+
+priv fn build_png_no_phys() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    b.push_u32_be(0u32)
+    b.push_bytes(b"IDAT")
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_bytes(b"IEND")
+    b.push_u32_be(0u32)
+    b.into_vec()
+}
+
+priv fn push_soi(mut b: std.bytes.Bytes) {
+    b.push_byte(0xFFu8)
+    b.push_byte(0xD8u8)
+}
+
+priv fn push_eoi(mut b: std.bytes.Bytes) {
+    b.push_byte(0xFFu8)
+    b.push_byte(0xD9u8)
+}
+
+priv fn push_jfif_app0(mut b: std.bytes.Bytes, unit: u8, xd: u16, yd: u16) {
+    b.push_byte(0xFFu8)
+    b.push_byte(0xE0u8)
+    b.push_u16_be(16u16)
+    b.push_bytes(b"JFIF\x00")
+    b.push_bytes(b"\x01\x01")
+    b.push_byte(unit)
+    b.push_u16_be(xd)
+    b.push_u16_be(yd)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+}
+
+priv fn push_exif_app1(mut b: std.bytes.Bytes, tiff: [u8]) {
+    b.push_byte(0xFFu8)
+    b.push_byte(0xE1u8)
+    b.push_u16_be((tiff.len() + 8u64).to_u16())
+    b.push_bytes(b"Exif\x00\x00")
+    b.push_bytes(tiff)
+}
+
+priv fn build_jpeg_jfif(unit: u8, xd: u16, yd: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    push_soi(mut b)
+    push_jfif_app0(mut b, unit, xd, yd)
+    push_eoi(mut b)
+    b.into_vec()
+}
+
+priv fn build_jpeg_exif(tiff: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(tiff.len() + 32u64)
+    push_soi(mut b)
+    push_exif_app1(mut b, tiff)
+    push_eoi(mut b)
+    b.into_vec()
+}
+
+priv fn build_jpeg_jfif_and_exif(jfif_first: bool, unit: u8, xd: u16, yd: u16, tiff: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(tiff.len() + 64u64)
+    push_soi(mut b)
+    if jfif_first {
+        push_jfif_app0(mut b, unit, xd, yd)
+        push_exif_app1(mut b, tiff)
+    } else {
+        push_exif_app1(mut b, tiff)
+        push_jfif_app0(mut b, unit, xd, yd)
+    }
+    push_eoi(mut b)
+    b.into_vec()
+}
+
+priv fn build_bmp(ppm_x: u32, ppm_y: u32, hdr_size: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_bytes(b"BM")
+    b.push_u32_le(46u32)
+    b.push_bytes(b"\x00\x00\x00\x00")
+    b.push_u32_le(54u32)
+    b.push_u32_le(hdr_size)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    b.push_bytes(b"\x01\x00")
+    b.push_bytes(b"\x20\x00")
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(ppm_x)
+    b.push_u32_le(ppm_y)
+    b.into_vec()
+}
+
+priv fn build_webp_with_exif(tiff: [u8], prefixed: bool, pad_before: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(tiff.len() + 48u64)
+    b.push_bytes(b"RIFF")
+    b.push_u32_le(0u32)
+    b.push_bytes(b"WEBP")
+    if pad_before {
+        // Odd-sized JUNK chunk: 3 payload bytes plus one pad byte.
+        b.push_bytes(b"JUNK")
+        b.push_u32_le(3u32)
+        b.push_bytes(b"\x01\x02\x03")
+        b.push_byte(0u8)
+    }
+    b.push_bytes(b"EXIF")
+    let exif_len = if prefixed { tiff.len() + 6u64 } else { tiff.len() }
+    b.push_u32_le(exif_len.to_u32())
+    if prefixed { b.push_bytes(b"Exif\x00\x00") }
+    b.push_bytes(tiff)
+    if exif_len % 2u64 == 1u64 { b.push_byte(0u8) }
+    let total = b.len()
+    b.put_u32_le(4u64, (total - 8u64).to_u32())
+    b.into_vec()
+}
+
+priv fn build_webp_no_exif() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_bytes(b"RIFF")
+    b.push_u32_le(20u32)
+    b.push_bytes(b"WEBP")
+    b.push_bytes(b"VP8 ")
+    b.push_u32_le(8u32)
+    b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    b.into_vec()
+}
+
+// --- Synthetic color-type byte builders ------------------------------------------------------
+
+priv fn probe_caps() -> image.Caps {
+    image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: 4096u64 }
+}
+
+priv fn solid_ct_img(w: u32, h: u32, red: u8, green: u8, blue: u8, alpha: u8) -> image.Image {
+    let buf = std.bytes.Bytes.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for _ in 0..(w.to_u64() * h.to_u64()) {
+        buf.push_byte(red)
+        buf.push_byte(green)
+        buf.push_byte(blue)
+        buf.push_byte(alpha)
+    }
+    image.Image { w, h, pixels: buf.into_vec() }
+}
+
+priv fn opaque_img() -> image.Image {
+    solid_ct_img(8u32, 5u32, 90u8, 140u8, 210u8, 255u8)
+}
+
+priv fn push_png_chunk(mut b: std.bytes.Bytes, kind: [u8], payload: [u8]) {
+    b.push_u32_be(payload.len().to_u32())
+    b.push_bytes(kind)
+    b.push_bytes(payload)
+    b.push_u32_be(0u32)
+}
+
+/// 1x1 depth-8 PNG with the given IHDR color type and optional tRNS before or after IDAT.
+priv fn build_png_color(color: u8, trns_before: bool, trns_after: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(112u64)
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_bytes(b"\x00\x00\x00\x01\x00\x00\x00\x01\x08")
+    ihdr.push_byte(color)
+    ihdr.push_bytes(b"\x00\x00\x00")
+    let ihdr_vec = ihdr.into_vec()
+    push_png_chunk(mut b, b"IHDR", std.Vec.view_of(ihdr_vec))
+    if trns_before {
+        if color == 0u8 {
+            push_png_chunk(mut b, b"tRNS", b"\x00\x00")
+        } else if color == 2u8 {
+            push_png_chunk(mut b, b"tRNS", b"\x00\x00\x00\x00\x00\x00")
+        } else {
+            push_png_chunk(mut b, b"tRNS", b"\x00")
+        }
+    }
+    push_png_chunk(mut b, b"IDAT", b"")
+    if trns_after { push_png_chunk(mut b, b"tRNS", b"\x00") }
+    push_png_chunk(mut b, b"IEND", b"")
+    b.into_vec()
+}
+
+/// RGBA (color type 2) PNG with a tEXt chunk before tRNS, which precedes IDAT.
+priv fn build_png_text_then_trns() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let ihdr = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_bytes(b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00")
+    let ihdr_vec = ihdr.into_vec()
+    push_png_chunk(mut b, b"IHDR", std.Vec.view_of(ihdr_vec))
+    push_png_chunk(mut b, b"tEXt", b"hello")
+    push_png_chunk(mut b, b"tRNS", b"\x00\x00\x00\x00\x00\x00")
+    push_png_chunk(mut b, b"IDAT", b"")
+    push_png_chunk(mut b, b"IEND", b"")
+    b.into_vec()
+}
+
+/// Header-only JPEG: SOI, APP1 stub, then SOF0 with the given component count.
+priv fn build_jpeg_components(components: u8, w: u16, h: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(64)
+    out.push_bytes(b"\xff\xd8\xff\xe1\x00\x0bAPP1\x00\xff\xc0\x00\x0b")
+    out.push(0xff)
+    out.push(0xc0)
+    let segment_len = 8u32 + components.to_u32() * 3u32
+    out.push((segment_len >> 8).to_u8())
+    out.push(segment_len.to_u8())
+    out.push(8)
+    out.push((h >> 8).to_u8())
+    out.push(h.to_u8())
+    out.push((w >> 8).to_u8())
+    out.push(w.to_u8())
+    out.push(components)
+    for i in 0..components.to_u64() {
+        out.push(i.to_u8() + 1)
+        out.push(0x11)
+        out.push(0)
+    }
+    out
+}
+
+/// 1x1 BMP with a 40-byte BITMAPINFOHEADER, BI_RGB and the given bit count.
+priv fn build_bmp_bits(bits: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_bytes(b"BM")
+    b.push_u32_le(54u32)
+    b.push_bytes(b"\x00\x00\x00\x00")
+    b.push_u32_le(54u32)
+    b.push_u32_le(40u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(bits)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(2835u32)
+    b.push_u32_le(2835u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.into_vec()
+}
+
+/// 1x1 32-bit BI_BITFIELDS BMP with a 108-byte BITMAPV4HEADER and a non-zero alpha mask.
+priv fn build_bmp_v4_alpha() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_bytes(b"BM")
+    b.push_u32_le(126u32)
+    b.push_bytes(b"\x00\x00\x00\x00")
+    b.push_u32_le(122u32)
+    b.push_u32_le(108u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(32u16)
+    b.push_u32_le(3u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(2835u32)
+    b.push_u32_le(2835u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0x00ff_0000u32)
+    b.push_u32_le(0x0000_ff00u32)
+    b.push_u32_le(0x0000_00ffu32)
+    b.push_u32_le(0xff00_0000u32)
+    b.push_bytes(b"BGRs")
+    for _ in 0..48u64 { b.push_byte(0u8) }
+    for _ in 0..4u64 { b.push_byte(0x7fu8) }
+    b.into_vec()
+}
+
+/// Minimal 1x1 VP8L WebP (5-byte VP8L payload plus pad byte) with an optional alpha flag.
+priv fn build_webp_vp8l(alpha: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_bytes(b"RIFF")
+    b.push_u32_le(18u32)
+    b.push_bytes(b"WEBP")
+    b.push_bytes(b"VP8L")
+    b.push_u32_le(5u32)
+    b.push_byte(0x2fu8)
+    let bits: u32 = if alpha { 0x1000_0000u32 } else { 0u32 }
+    b.push_u32_le(bits)
+    b.push_byte(0u8)
+    b.into_vec()
+}
+
+/// Minimal 1x1 QOI stream: 14-byte header plus the optional 8-byte end marker.
+priv fn build_qoi(channels: u8, with_end: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_bytes(b"qoif")
+    b.push_u32_be(1u32)
+    b.push_u32_be(1u32)
+    b.push_byte(channels)
+    b.push_byte(0u8)
+    if with_end { b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01") }
+    b.into_vec()
+}
+
+/// Legacy 18-byte TGA header (no 2.0 footer) plus a dummy pixel.
+priv fn build_tga_legacy(image_type: u8, w: u16, h: u16, depth: u8, descriptor: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(image_type)
+    b.push_bytes(b"\x00\x00\x00\x00\x00")
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u16_le(w)
+    b.push_u16_le(h)
+    b.push_byte(depth)
+    b.push_byte(descriptor)
+    b.push_bytes(b"\x00\x00\x00\x00")
+    b.into_vec()
+}
+
+priv fn push_tiff_short_entry(mut b: std.bytes.Bytes, little: bool, tag: u16, value: u16) {
+    push_ordered_u16(mut b, little, tag)
+    push_ordered_u16(mut b, little, 3u16)
+    push_ordered_u32(mut b, little, 1u32)
+    push_ordered_u16(mut b, little, value)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+}
+
+priv fn push_tiff_short2_entry(mut b: std.bytes.Bytes, little: bool, tag: u16, a: u16, second: u16) {
+    push_ordered_u16(mut b, little, tag)
+    push_ordered_u16(mut b, little, 3u16)
+    push_ordered_u32(mut b, little, 2u32)
+    push_ordered_u16(mut b, little, a)
+    push_ordered_u16(mut b, little, second)
+}
+
+priv fn push_tiff_long_entry(mut b: std.bytes.Bytes, little: bool, tag: u16, value: u32) {
+    push_ordered_u16(mut b, little, tag)
+    push_ordered_u16(mut b, little, 4u16)
+    push_ordered_u32(mut b, little, 1u32)
+    push_ordered_u32(mut b, little, value)
+}
+
+priv fn push_tiff_offset_entry(
+    mut b: std.bytes.Bytes,
+    little: bool,
+    tag: u16,
+    kind: u16,
+    count: u32,
+    offset: u32,
+) {
+    push_ordered_u16(mut b, little, tag)
+    push_ordered_u16(mut b, little, kind)
+    push_ordered_u32(mut b, little, count)
+    push_ordered_u32(mut b, little, offset)
+}
+
+/// Minimal 1x1 8-bit single-strip classic TIFF with photometric tag 262, `samples` samples per
+/// pixel, optional ExtraSamples = 2 (unassociated alpha), and a 768-entry colormap for
+/// photometric 3 (palette).
+priv fn build_tiff_color(little: bool, photometric: u16, samples: u16, alpha: bool) -> Vec<u8> {
+    let colormap = photometric == 3u16
+    let entries: u16 = 11u16 + (if colormap { 1u16 } else { 0u16 }) + (if alpha { 1u16 } else { 0u16 })
+    let ifd_bytes = 2u64 + entries.to_u64() * 12u64 + 4u64
+    let bps_bytes: u64 = if samples > 2u16 { samples.to_u64() * 2u64 } else { 0u64 }
+    let bps_off = 8u64 + ifd_bytes
+    let cmap_bytes: u64 = if colormap { 768u64 * 2u64 } else { 0u64 }
+    let cmap_off = bps_off + bps_bytes
+    let pixel_off = cmap_off + cmap_bytes
+    let pixel_len = samples.to_u64()
+    let b = std.bytes.Bytes.with_capacity(pixel_off + pixel_len)
+    if little { b.push_bytes(b"II") } else { b.push_bytes(b"MM") }
+    push_ordered_u16(mut b, little, 42u16)
+    push_ordered_u32(mut b, little, 8u32)
+    push_ordered_u16(mut b, little, entries)
+    push_tiff_long_entry(mut b, little, 256u16, 1u32)
+    push_tiff_long_entry(mut b, little, 257u16, 1u32)
+    if samples == 1u16 {
+        push_tiff_short_entry(mut b, little, 258u16, 8u16)
+    } else if samples == 2u16 {
+        push_tiff_short2_entry(mut b, little, 258u16, 8u16, 8u16)
+    } else {
+        push_tiff_offset_entry(mut b, little, 258u16, 3u16, samples.to_u32(), bps_off.to_u32())
+    }
+    push_tiff_short_entry(mut b, little, 259u16, 1u16)
+    push_tiff_short_entry(mut b, little, 262u16, photometric)
+    push_tiff_long_entry(mut b, little, 273u16, pixel_off.to_u32())
+    push_tiff_short_entry(mut b, little, 277u16, samples)
+    push_tiff_long_entry(mut b, little, 278u16, 1u32)
+    push_tiff_long_entry(mut b, little, 279u16, pixel_len.to_u32())
+    push_tiff_short_entry(mut b, little, 284u16, 1u16)
+    push_tiff_short_entry(mut b, little, 317u16, 1u16)
+    if colormap {
+        push_tiff_offset_entry(mut b, little, 320u16, 3u16, 768u32, cmap_off.to_u32())
+    }
+    if alpha {
+        push_tiff_short_entry(mut b, little, 338u16, 2u16)
+    }
+    push_ordered_u32(mut b, little, 0u32)
+    if samples > 2u16 {
+        for _ in 0..samples.to_u64() { push_ordered_u16(mut b, little, 8u16) }
+    }
+    for _ in 0..(cmap_bytes / 2u64) { push_ordered_u16(mut b, little, 0u16) }
+    for _ in 0..pixel_len { b.push_byte(128u8) }
+    b.into_vec()
+}
+
+/// One-entry ICO directory carrying `payload` (embedded PNG or DIB).
+priv fn build_ico_with_payload(w: u8, h: u8, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32u64 + payload.len())
+    b.push_u16_le(0u16)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_byte(w)
+    b.push_byte(h)
+    b.push_bytes(b"\x00\x00")
+    b.push_u16_le(0u16)
+    b.push_u16_le(32u16)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_u32_le(22u32)
+    b.push_bytes(payload)
+    b.into_vec()
+}
+
+/// Two-entry ICO directory: first entry (w1 x h1, p1), second entry (w2 x h2, p2).
+priv fn build_ico_pair(w1: u8, h1: u8, p1: [u8], w2: u8, h2: u8, p2: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + p1.len() + p2.len())
+    b.push_u16_le(0u16)
+    b.push_u16_le(1u16)
+    b.push_u16_le(2u16)
+    let off1: u32 = 6u32 + 32u32
+    let off2: u32 = off1 + p1.len().to_u32()
+    b.push_byte(w1)
+    b.push_byte(h1)
+    b.push_bytes(b"\x00\x00")
+    b.push_u16_le(1u16)
+    b.push_u16_le(32u16)
+    b.push_u32_le(p1.len().to_u32())
+    b.push_u32_le(off1)
+    b.push_byte(w2)
+    b.push_byte(h2)
+    b.push_bytes(b"\x00\x00")
+    b.push_u16_le(1u16)
+    b.push_u16_le(32u16)
+    b.push_u32_le(p2.len().to_u32())
+    b.push_u32_le(off2)
+    b.push_bytes(p1)
+    b.push_bytes(p2)
+    b.into_vec()
+}
+
+/// 40-byte DIB payload with the given header size at +0 and bit count at +14.
+priv fn build_ico_dib_hdr(hdr: u32, bits: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    b.push_u32_le(hdr)
+    b.push_u32_le(1u32)
+    b.push_u32_le(1u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(bits)
+    for _ in 0..24u64 { b.push_byte(0u8) }
+    b.into_vec()
+}
+
+priv fn build_ico_dib(bits: u16) -> Vec<u8> {
+    build_ico_dib_hdr(40u32, bits)
+}
+
+/// 12-byte BITMAPCOREHEADER payload with the bit count at +10.
+priv fn build_ico_core(bits: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_u32_le(12u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u16_le(1u16)
+    b.push_u16_le(bits)
+    b.into_vec()
+}
+
+priv fn iso_box(kind: [u8], payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + payload.len())
+    b.push_u32_be((payload.len() + 8u64).to_u32())
+    b.push_bytes(kind)
+    b.push_bytes(payload)
+    b.into_vec()
+}
+
+/// FullBox: 4 zero version/flags bytes then `body`, wrapped as a box named `kind`.
+priv fn iso_fullbox(kind: [u8], body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64 + body.len())
+    b.push_bytes(b"\x00\x00\x00\x00")
+    b.push_bytes(body)
+    let inner = b.into_vec()
+    iso_box(kind, std.Vec.view_of(inner))
+}
+
+/// `pixi` FullBox body: channel count then one 8-bit depth byte per channel.
+priv fn iso_pixi(channels: u8) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(1u64 + channels.to_u64())
+    body.push_byte(channels)
+    for _ in 0..channels.to_u64() { body.push_byte(8u8) }
+    let body_vec = body.into_vec()
+    iso_fullbox(b"pixi", std.Vec.view_of(body_vec))
+}
+
+/// `auxC` FullBox: an alpha auxiliary URN when `alpha`, else a non-alpha hdrgainmap URN.
+priv fn iso_auxc(alpha: bool) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    if alpha {
+        body.push_bytes(b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\x00")
+    } else {
+        body.push_bytes(b"urn:com:apple:photo:2020:aux:hdrgainmap\x00")
+    }
+    let body_vec = body.into_vec()
+    iso_fullbox(b"auxC", std.Vec.view_of(body_vec))
+}
+
+priv fn iso_join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.into_vec()
+}
+
+/// ISOBMFF file: `ftyp` then `meta` FullBox → `iprp` → `ipco` holding `children`.
+priv fn iso_avif_with(children: [u8]) -> Vec<u8> {
+    let ipco = iso_box(b"ipco", children)
+    let iprp = iso_box(b"iprp", std.Vec.view_of(ipco))
+    let meta = iso_fullbox(b"meta", std.Vec.view_of(iprp))
+    let out = std.bytes.Bytes.with_capacity(16u64 + meta.len())
+    let ftyp = iso_box(b"ftyp", b"avif\x00\x00\x00\x00")
+    out.push_bytes(std.Vec.view_of(ftyp))
+    out.push_bytes(std.Vec.view_of(meta))
+    out.into_vec()
+}
+
+// --- Tests ----------------------------------------------------------------------------------
+
+test "dpi default, swapped and size_inches" {
+    assert imgv.DEFAULT_DPI == 96.0
+    let d = imgv.Dpi {}
+    assert d.x == 96.0 && d.y == 96.0
+    let s = imgv.Dpi.swapped(imgv.Dpi { x: 300.0, y: 150.0 })
+    assert s.x == 150.0 && s.y == 300.0
+    let sd = imgv.Dpi.swapped(imgv.Dpi {})
+    assert is_default(sd)
+    let (w, h) = imgv.size_inches(13800u32, 2700u32, imgv.Dpi { x: 300.0, y: 300.0 })
+    assert dpi_near(w, 46.0) && dpi_near(h, 9.0)
+    let (w2, h2) = imgv.size_inches(2400u32, 5044u32, imgv.Dpi { x: 1200.0, y: 1200.0 })
+    assert dpi_near(w2, 2.0) && dpi_near(h2, 5044.0 / 1200.0)
+    let (w3, h3) = imgv.size_inches(600u32, 200u32, imgv.Dpi { x: 100.0, y: 50.0 })
+    assert dpi_near(w3, 6.0) && dpi_near(h3, 4.0)
+    let (w4, h4) = imgv.size_inches(600u32, 200u32, s)
+    assert dpi_near(w4, 4.0) && dpi_near(h4, 200.0 / 300.0)
+}
+
+test "read_dpi png phys" {
+    let d = imgv.read_dpi(build_png_with_phys(3780u32, 3780u32, 1u8), .Png)
+    assert dpi_near(d.x, 3780.0 * 0.0254)
+    assert dpi_near(d.y, 3780.0 * 0.0254)
+    let d2 = imgv.read_dpi(build_png_with_phys(11811u32, 5906u32, 1u8), .Png)
+    assert dpi_near(d2.x, 11811.0 * 0.0254)
+    assert dpi_near(d2.y, 5906.0 * 0.0254)
+    // Unit 0 is aspect ratio only.
+    assert is_default(imgv.read_dpi(build_png_with_phys(3780u32, 3780u32, 0u8), .Png))
+    assert is_default(imgv.read_dpi(build_png_with_phys(3780u32, 3780u32, 2u8), .Png))
+    // Zero density defaults (both, or one axis).
+    assert is_default(imgv.read_dpi(build_png_with_phys(0u32, 0u32, 1u8), .Png))
+    let one = imgv.read_dpi(build_png_with_phys(11811u32, 0u32, 1u8), .Png)
+    assert dpi_near(one.x, 11811.0 * 0.0254) && dpi_near(one.y, 96.0)
+    // Missing pHYs.
+    assert is_default(imgv.read_dpi(build_png_no_phys(), .Png))
+    // Chunk walk skips earlier chunks (with CRC) before finding pHYs.
+    let after = imgv.read_dpi(build_png_text_then_phys(11811u32, 11811u32), .Png)
+    assert dpi_near(after.x, 11811.0 * 0.0254) && dpi_near(after.y, 11811.0 * 0.0254)
+}
+
+test "read_dpi png truncated and malformed" {
+    let t1 = std.bytes.Bytes.with_capacity(32u64)
+    t1.push_bytes(b"\x89PNG\r\n\x1a\n")
+    t1.push_u32_be(9u32)
+    t1.push_bytes(b"pHYs")
+    t1.push_bytes(b"\x00\x00\x00\x01")
+    let v1 = t1.into_vec()
+    assert is_default(imgv.read_dpi(std.Vec.view_of(v1), .Png))
+
+    let t2 = std.bytes.Bytes.with_capacity(32u64)
+    t2.push_bytes(b"\x89PNG\r\n\x1a\n")
+    t2.push_u32_be(0xFFFF_FFFFu32)
+    t2.push_bytes(b"tEXt")
+    t2.push_bytes(b"abc")
+    let v2 = t2.into_vec()
+    assert is_default(imgv.read_dpi(std.Vec.view_of(v2), .Png))
+
+    let t3 = std.bytes.Bytes.with_capacity(16u64)
+    t3.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let v3 = t3.into_vec()
+    assert is_default(imgv.read_dpi(std.Vec.view_of(v3), .Png))
+    assert is_default(imgv.read_dpi(b"\x89PNG", .Png))
+    assert is_default(imgv.read_dpi(b"", .Png))
+}
+
+test "read_dpi jpeg jfif" {
+    let inch = imgv.read_dpi(build_jpeg_jfif(1u8, 300u16, 300u16), .Jpeg)
+    assert dpi_near(inch.x, 300.0) && dpi_near(inch.y, 300.0)
+    let cm = imgv.read_dpi(build_jpeg_jfif(2u8, 100u16, 200u16), .Jpeg)
+    assert dpi_near(cm.x, 254.0) && dpi_near(cm.y, 508.0)
+    assert is_default(imgv.read_dpi(build_jpeg_jfif(0u8, 300u16, 300u16), .Jpeg))
+    assert is_default(imgv.read_dpi(build_jpeg_jfif(1u8, 0u16, 0u16), .Jpeg))
+    let half = imgv.read_dpi(build_jpeg_jfif(1u8, 0u16, 300u16), .Jpeg)
+    assert dpi_near(half.x, 96.0) && dpi_near(half.y, 300.0)
+    let half2 = imgv.read_dpi(build_jpeg_jfif(1u8, 300u16, 0u16), .Jpeg)
+    assert dpi_near(half2.x, 300.0) && dpi_near(half2.y, 96.0)
+    // No SOI / SOI only / truncated APP0.
+    assert is_default(imgv.read_dpi(b"", .Jpeg))
+    assert is_default(imgv.read_dpi(b"\xff\xd8", .Jpeg))
+    assert is_default(imgv.read_dpi(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00", .Jpeg))
+}
+
+test "read_dpi jpeg exif" {
+    let le = build_tiff(true, 300u32, 1u32, 600u32, 1u32, 2u16)
+    let dle = imgv.read_dpi(build_jpeg_exif(std.Vec.view_of(le)), .Jpeg)
+    assert dpi_near(dle.x, 300.0) && dpi_near(dle.y, 600.0)
+    let be = build_tiff(false, 300u32, 1u32, 150u32, 1u32, 2u16)
+    let dbe = imgv.read_dpi(build_jpeg_exif(std.Vec.view_of(be)), .Jpeg)
+    assert dpi_near(dbe.x, 300.0) && dpi_near(dbe.y, 150.0)
+    // Unit 3 = cm.
+    let cm = build_tiff(true, 100u32, 1u32, 50u32, 1u32, 3u16)
+    let dcm = imgv.read_dpi(build_jpeg_exif(std.Vec.view_of(cm)), .Jpeg)
+    assert dpi_near(dcm.x, 254.0) && dpi_near(dcm.y, 127.0)
+    // Non-unit rationals.
+    let frac = build_tiff(true, 600u32, 2u32, 900u32, 3u32, 2u16)
+    let dfrac = imgv.read_dpi(build_jpeg_exif(std.Vec.view_of(frac)), .Jpeg)
+    assert dpi_near(dfrac.x, 300.0) && dpi_near(dfrac.y, 300.0)
+    // EXIF wins over JFIF, in either segment order.
+    let win = build_tiff(true, 300u32, 1u32, 600u32, 1u32, 2u16)
+    let w1 = build_jpeg_jfif_and_exif(true, 1u8, 72u16, 72u16, std.Vec.view_of(win))
+    let dw1 = imgv.read_dpi(std.Vec.view_of(w1), .Jpeg)
+    assert dpi_near(dw1.x, 300.0) && dpi_near(dw1.y, 600.0)
+    let w2 = build_jpeg_jfif_and_exif(false, 1u8, 72u16, 72u16, std.Vec.view_of(win))
+    let dw2 = imgv.read_dpi(std.Vec.view_of(w2), .Jpeg)
+    assert dpi_near(dw2.x, 300.0) && dpi_near(dw2.y, 600.0)
+    // Unusable EXIF (no unit) falls back to JFIF.
+    let nounit = build_tiff(true, 300u32, 1u32, 300u32, 1u32, 1u16)
+    let fb = build_jpeg_jfif_and_exif(true, 1u8, 150u16, 150u16, std.Vec.view_of(nounit))
+    let dfb = imgv.read_dpi(std.Vec.view_of(fb), .Jpeg)
+    assert dpi_near(dfb.x, 150.0) && dpi_near(dfb.y, 150.0)
+    // Zero density on one EXIF axis defaults that axis.
+    let half = build_tiff(true, 0u32, 1u32, 300u32, 1u32, 2u16)
+    let dhalf = imgv.read_dpi(build_jpeg_exif(std.Vec.view_of(half)), .Jpeg)
+    assert dpi_near(dhalf.x, 96.0) && dpi_near(dhalf.y, 300.0)
+    // Both EXIF axes zero (and zero denominator) are unusable: JFIF wins, no trap.
+    let zero = build_tiff(true, 0u32, 1u32, 0u32, 1u32, 2u16)
+    let dz = imgv.read_dpi(build_jpeg_jfif_and_exif(false, 1u8, 72u16, 72u16, std.Vec.view_of(zero)), .Jpeg)
+    assert dpi_near(dz.x, 72.0) && dpi_near(dz.y, 72.0)
+    let badden = build_tiff(true, 300u32, 0u32, 300u32, 0u32, 2u16)
+    assert is_default(imgv.read_dpi(build_jpeg_exif(std.Vec.view_of(badden)), .Jpeg))
+}
+
+test "read_dpi jpeg malformed exif falls back" {
+    let tiff = build_tiff(true, 300u32, 1u32, 300u32, 1u32, 2u16)
+    let b = std.bytes.Bytes.with_capacity(80u64)
+    push_soi(mut b)
+    push_jfif_app0(mut b, 1u8, 72u16, 72u16)
+    // APP1 with Exif header but only the first 10 bytes of the TIFF stream.
+    b.push_byte(0xFFu8)
+    b.push_byte(0xE1u8)
+    b.push_u16_be(18u16)
+    b.push_bytes(b"Exif\x00\x00")
+    b.push_bytes(std.Vec.view_of(tiff)[0u64..10u64])
+    push_eoi(mut b)
+    let trunc = b.into_vec()
+    let d = imgv.read_dpi(std.Vec.view_of(trunc), .Jpeg)
+    assert dpi_near(d.x, 72.0) && dpi_near(d.y, 72.0)
+
+    // EXIF with an IFD offset past the end of the segment.
+    let bad = b"II\x2a\x00\xff\xff\xff\xff"
+    let jb = build_jpeg_exif(bad)
+    assert is_default(imgv.read_dpi(std.Vec.view_of(jb), .Jpeg))
+
+    // APP1 with only "Exif\0\0" and no TIFF bytes.
+    let b2 = std.bytes.Bytes.with_capacity(48u64)
+    push_soi(mut b2)
+    b2.push_byte(0xFFu8)
+    b2.push_byte(0xE1u8)
+    b2.push_u16_be(8u16)
+    b2.push_bytes(b"Exif\x00\x00")
+    push_eoi(mut b2)
+    let only = b2.into_vec()
+    assert is_default(imgv.read_dpi(std.Vec.view_of(only), .Jpeg))
+
+    // Segment length larger than the remaining bytes.
+    let b3 = std.bytes.Bytes.with_capacity(48u64)
+    push_soi(mut b3)
+    b3.push_byte(0xFFu8)
+    b3.push_byte(0xE0u8)
+    b3.push_u16_be(200u16)
+    b3.push_bytes(b"JFIF\x00")
+    let cut = b3.into_vec()
+    assert is_default(imgv.read_dpi(std.Vec.view_of(cut), .Jpeg))
+}
+
+test "read_dpi tiff" {
+    let le = build_tiff(true, 300u32, 1u32, 600u32, 1u32, 2u16)
+    let dle = imgv.read_dpi(std.Vec.view_of(le), .Tiff)
+    assert dpi_near(dle.x, 300.0) && dpi_near(dle.y, 600.0)
+    let be = build_tiff(false, 300u32, 1u32, 600u32, 1u32, 2u16)
+    let dbe = imgv.read_dpi(std.Vec.view_of(be), .Tiff)
+    assert dpi_near(dbe.x, 300.0) && dpi_near(dbe.y, 600.0)
+    let cm = build_tiff(true, 100u32, 1u32, 200u32, 1u32, 3u16)
+    let dcm = imgv.read_dpi(std.Vec.view_of(cm), .Tiff)
+    assert dpi_near(dcm.x, 254.0) && dpi_near(dcm.y, 508.0)
+    let cmbe = build_tiff(false, 100u32, 1u32, 100u32, 1u32, 3u16)
+    let dcmbe = imgv.read_dpi(std.Vec.view_of(cmbe), .Tiff)
+    assert dpi_near(dcmbe.x, 254.0) && dpi_near(dcmbe.y, 254.0)
+    // Unit 1 (no absolute unit) and unit 0 are unusable.
+    assert is_default(imgv.read_dpi(build_tiff(true, 1u32, 1u32, 1u32, 1u32, 1u16), .Tiff))
+    assert is_default(imgv.read_dpi(build_tiff(true, 300u32, 1u32, 300u32, 1u32, 0u16), .Tiff))
+    // Missing axis defaults that axis.
+    let half = build_tiff(true, 300u32, 0u32, 300u32, 1u32, 2u16)
+    let dhalf = imgv.read_dpi(std.Vec.view_of(half), .Tiff)
+    assert dpi_near(dhalf.x, 96.0) && dpi_near(dhalf.y, 300.0)
+    // Real encoder output: unitless 1/1 resolution -> default 96.
+    let tif = image.tiff_encode(sample_image())?
+    assert is_default(imgv.read_dpi(std.Vec.view_of(tif), .Tiff))
+    // Bad magic, short input, IFD count running past the end.
+    assert is_default(imgv.read_dpi(b"II\x2b\x00\x08\x00\x00\x00", .Tiff))
+    assert is_default(imgv.read_dpi(b"II\x2a\x00", .Tiff))
+    assert is_default(imgv.read_dpi(b"XX\x2a\x00\x08\x00\x00\x00", .Tiff))
+    let bad = b"II\x2a\x00\x08\x00\x00\x00\xff\xff"
+    assert is_default(imgv.read_dpi(bad, .Tiff))
+}
+
+test "read_dpi bmp" {
+    let d = imgv.read_dpi(build_bmp(11811u32, 5906u32, 40u32), .Bmp)
+    assert dpi_near(d.x, 11811.0 * 0.0254) && dpi_near(d.y, 5906.0 * 0.0254)
+    for hdr in [40u32, 52u32, 56u32, 108u32, 124u32] {
+        let dh = imgv.read_dpi(build_bmp(11811u32, 11811u32, hdr), .Bmp)
+        assert dpi_near(dh.x, 11811.0 * 0.0254) && dpi_near(dh.y, 11811.0 * 0.0254)
+    }
+    assert is_default(imgv.read_dpi(build_bmp(0u32, 0u32, 40u32), .Bmp))
+    let half = imgv.read_dpi(build_bmp(11811u32, 0u32, 40u32), .Bmp)
+    assert dpi_near(half.x, 11811.0 * 0.0254) && dpi_near(half.y, 96.0)
+    // Signed 32-bit negative values (0xFFFFFFFF = -1, 0x80000000 = min) are invalid.
+    assert is_default(imgv.read_dpi(build_bmp(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, 40u32), .Bmp))
+    assert is_default(imgv.read_dpi(build_bmp(0x8000_0000u32, 0x8000_0000u32, 124u32), .Bmp))
+    assert is_default(imgv.read_dpi(build_bmp(11811u32, 11811u32, 12u32), .Bmp))
+    assert is_default(imgv.read_dpi(build_bmp(11811u32, 11811u32, 64u32), .Bmp))
+    // Header cut short of offset 46.
+    let full = build_bmp(11811u32, 11811u32, 40u32)
+    let short = std.Vec.view_of(full)[0u64..45u64]
+    assert is_default(imgv.read_dpi(short, .Bmp))
+    assert is_default(imgv.read_dpi(b"BM", .Bmp))
+    // Real encoder output: writes 2835 pixels/metre (~72 DPI), not zero.
+    let bmp = image.bmp_encode(sample_image())?
+    let db = imgv.read_dpi(std.Vec.view_of(bmp), .Bmp)
+    assert dpi_near(db.x, 2835.0 * 0.0254) && dpi_near(db.y, 2835.0 * 0.0254)
+}
+
+test "read_dpi webp" {
+    let tiff = build_tiff(true, 300u32, 1u32, 600u32, 1u32, 2u16)
+    let prefixed = build_webp_with_exif(std.Vec.view_of(tiff), true, false)
+    let dp = imgv.read_dpi(std.Vec.view_of(prefixed), .Webp)
+    assert dpi_near(dp.x, 300.0) && dpi_near(dp.y, 600.0)
+    let bare = build_webp_with_exif(std.Vec.view_of(tiff), false, false)
+    let dbare = imgv.read_dpi(std.Vec.view_of(bare), .Webp)
+    assert dpi_near(dbare.x, 300.0) && dpi_near(dbare.y, 600.0)
+    // Odd-sized JUNK chunk before EXIF (pad byte skipped).
+    let padded = build_webp_with_exif(std.Vec.view_of(tiff), true, true)
+    let dpad = imgv.read_dpi(std.Vec.view_of(padded), .Webp)
+    assert dpi_near(dpad.x, 300.0) && dpi_near(dpad.y, 600.0)
+    // Big-endian TIFF in a bare EXIF chunk, odd length (+6 prefix = odd -> pad byte).
+    let tbe = build_tiff(false, 150u32, 1u32, 300u32, 1u32, 2u16)
+    let odd = build_webp_with_exif(std.Vec.view_of(tbe), true, false)
+    let dodd = imgv.read_dpi(std.Vec.view_of(odd), .Webp)
+    assert dpi_near(dodd.x, 150.0) && dpi_near(dodd.y, 300.0)
+    assert is_default(imgv.read_dpi(build_webp_no_exif(), .Webp))
+    // Unusable EXIF (unit 1) -> default.
+    let nounit = build_tiff(true, 300u32, 1u32, 300u32, 1u32, 1u16)
+    let un = build_webp_with_exif(std.Vec.view_of(nounit), true, false)
+    assert is_default(imgv.read_dpi(std.Vec.view_of(un), .Webp))
+}
+
+test "read_dpi webp truncated and malformed" {
+    assert is_default(imgv.read_dpi(b"RIFF\x04\x00\x00\x00WEBP", .Webp))
+    assert is_default(imgv.read_dpi(b"RIFF", .Webp))
+    assert is_default(imgv.read_dpi(b"RIFF\xff\xff\xff\xffWEBPEXIF\xff\xff\xff\xff", .Webp))
+    // EXIF chunk claims more bytes than the RIFF payload holds.
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_bytes(b"RIFF")
+    b.push_u32_le(20u32)
+    b.push_bytes(b"WEBP")
+    b.push_bytes(b"EXIF")
+    b.push_u32_le(200u32)
+    b.push_bytes(b"II\x2a\x00")
+    let v = b.into_vec()
+    assert is_default(imgv.read_dpi(std.Vec.view_of(v), .Webp))
+    // Zero-length chunks terminate cleanly.
+    let z = std.bytes.Bytes.with_capacity(32u64)
+    z.push_bytes(b"RIFF")
+    z.push_u32_le(12u32)
+    z.push_bytes(b"WEBP")
+    z.push_bytes(b"JUNK")
+    z.push_u32_le(0u32)
+    let vz = z.into_vec()
+    assert is_default(imgv.read_dpi(std.Vec.view_of(vz), .Webp))
+}
+
+test "read_dpi real jpeg files" {
+    provide { std.sys.SystemFs } {
+        let big = std.sys.Fs.read("testdata/big.jpg")?
+        let d1 = imgv.read_dpi(std.Vec.view_of(big), .Jpeg)
+        assert dpi_near(d1.x, 300.0) && dpi_near(d1.y, 300.0)
+        let copy = std.sys.Fs.read("testdata/1 copy.jpg")?
+        let d2 = imgv.read_dpi(std.Vec.view_of(copy), .Jpeg)
+        assert dpi_near(d2.x, 1200.0) && dpi_near(d2.y, 1200.0)
+    }
+}
+
+test "read_dpi encoder defaults" {
+    let png = image.png_encode(sample_image())?
+    assert is_default(imgv.read_dpi(std.Vec.view_of(png), .Png))
+    let jpg = image.jpeg_encode(sample_image(), 92u32)?
+    assert is_default(imgv.read_dpi(std.Vec.view_of(jpg), .Jpeg))
+}
+
+test "read_dpi unsupported formats and garbage" {
+    // Even PNG bytes with pHYs give the default under formats with no resolution field.
+    let png = build_png_with_phys(11811u32, 11811u32, 1u8)
+    for f in [imgv.Format.Gif, imgv.Format.Qoi, imgv.Format.Ppm, imgv.Format.Tga,
+        imgv.Format.Svg, imgv.Format.Ico, imgv.Format.Avif, imgv.Format.Heic, imgv.Format.Unknown] {
+        assert_default(png, f)
+    }
+    for f in [imgv.Format.Png, imgv.Format.Jpeg, imgv.Format.Gif, imgv.Format.Webp,
+        imgv.Format.Bmp, imgv.Format.Qoi, imgv.Format.Ppm, imgv.Format.Tga, imgv.Format.Tiff,
+        imgv.Format.Svg, imgv.Format.Ico, imgv.Format.Avif, imgv.Format.Heic, imgv.Format.Unknown] {
+        assert_default(b"", f)
+        assert_default(b"garbage bytes that are not an image", f)
+        assert_default(b"\xff", f)
+        assert_default(b"\xff\xd8", f)
+    }
+}
+
+test "colortype name labels" {
+    assert imgv.ColorType.name(.Gray) == "Grayscale"
+    assert imgv.ColorType.name(.GrayAlpha) == "Gray+Alpha"
+    assert imgv.ColorType.name(.Rgb) == "RGB"
+    assert imgv.ColorType.name(.Rgba) == "RGBA"
+    assert imgv.ColorType.name(.Indexed) == "Indexed"
+    assert imgv.ColorType.name(.Cmyk) == "CMYK"
+    assert imgv.ColorType.name(.Vector) == "Vector"
+    assert imgv.ColorType.name(.Unknown) == "Unknown"
+    assert imgv.ColorType.Gray == imgv.ColorType.Gray
+    assert imgv.ColorType.Gray != imgv.ColorType.Rgba
+}
+
+test "read_color_type png color types and tRNS" {
+    assert imgv.read_color_type(build_png_color(0u8, false, false), .Png) == .Gray
+    assert imgv.read_color_type(build_png_color(2u8, false, false), .Png) == .Rgb
+    assert imgv.read_color_type(build_png_color(3u8, false, false), .Png) == .Indexed
+    assert imgv.read_color_type(build_png_color(4u8, false, false), .Png) == .GrayAlpha
+    assert imgv.read_color_type(build_png_color(6u8, false, false), .Png) == .Rgba
+    // IHDR color types outside 0/2/3/4/6 are unrecognized.
+    assert imgv.read_color_type(build_png_color(1u8, false, false), .Png) == .Unknown
+    assert imgv.read_color_type(build_png_color(5u8, false, false), .Png) == .Unknown
+    assert imgv.read_color_type(build_png_color(7u8, false, false), .Png) == .Unknown
+    assert imgv.read_color_type(build_png_color(255u8, false, false), .Png) == .Unknown
+    // tRNS before IDAT adds alpha to gray and truecolor; palette stays Indexed.
+    assert imgv.read_color_type(build_png_color(0u8, true, false), .Png) == .GrayAlpha
+    assert imgv.read_color_type(build_png_color(2u8, true, false), .Png) == .Rgba
+    assert imgv.read_color_type(build_png_color(3u8, true, false), .Png) == .Indexed
+    assert imgv.read_color_type(build_png_color(4u8, true, false), .Png) == .GrayAlpha
+    assert imgv.read_color_type(build_png_color(6u8, true, false), .Png) == .Rgba
+    // tRNS after IDAT is ignored.
+    assert imgv.read_color_type(build_png_color(0u8, false, true), .Png) == .Gray
+    assert imgv.read_color_type(build_png_color(2u8, false, true), .Png) == .Rgb
+    // Chunk walk skips a pHYs chunk before IEND (existing builder writes IHDR color type 6).
+    let phys = build_png_with_phys(3780u32, 3780u32, 1u8)
+    assert imgv.read_color_type(std.Vec.view_of(phys), .Png) == .Rgba
+    // The DPI-only builder starts with tEXt instead of IHDR, so it is not a PNG header.
+    let text_phys = build_png_text_then_phys(300u32, 300u32)
+    assert imgv.read_color_type(std.Vec.view_of(text_phys), .Png) == .Unknown
+    let skipped = build_png_text_then_trns()
+    assert imgv.read_color_type(std.Vec.view_of(skipped), .Png) == .Rgba
+}
+
+test "read_color_type png malformed and encoder output" {
+    assert imgv.read_color_type(b"", .Png) == .Unknown
+    assert imgv.read_color_type(b"\x89PNG\r\n\x1a\n", .Png) == .Unknown
+    assert imgv.read_color_type(b"\x89PNG", .Png) == .Unknown
+    let good = build_png_color(2u8, false, false)
+    let view: [u8] = std.Vec.view_of(good)
+    // Truncated inside the signature or IHDR.
+    assert imgv.read_color_type(view[0u64..32u64], .Png) == .Unknown
+    assert imgv.read_color_type(view[0u64..20u64], .Png) == .Unknown
+    // Wrong signature.
+    let badsig = build_png_color(2u8, false, false)
+    badsig[0] = 0u8
+    assert imgv.read_color_type(std.Vec.view_of(badsig), .Png) == .Unknown
+    // Wrong IHDR length (12 instead of 13).
+    let badlen = build_png_color(2u8, false, false)
+    badlen[11] = 12u8
+    assert imgv.read_color_type(std.Vec.view_of(badlen), .Png) == .Unknown
+    // Wrong first chunk type.
+    let badtype = build_png_color(2u8, false, false)
+    badtype[12] = 88u8
+    assert imgv.read_color_type(std.Vec.view_of(badtype), .Png) == .Unknown
+    // Chunk after IHDR claims 4 GiB.
+    let huge = std.bytes.Bytes.with_capacity(48u64)
+    huge.push_bytes(view[0u64..33u64])
+    huge.push_u32_be(0xFFFF_FFFFu32)
+    huge.push_bytes(b"tRNS")
+    huge.push_bytes(b"\x00\x00")
+    let huge_vec = huge.into_vec()
+    assert imgv.read_color_type(std.Vec.view_of(huge_vec), .Png) == .Unknown
+    // tRNS payload + CRC run past the end of the data.
+    let trunc_t = std.bytes.Bytes.with_capacity(64u64)
+    trunc_t.push_bytes(view[0u64..33u64])
+    trunc_t.push_u32_be(6u32)
+    trunc_t.push_bytes(b"tRNS")
+    trunc_t.push_bytes(b"\x00\x00")
+    let trunc_t_vec = trunc_t.into_vec()
+    assert imgv.read_color_type(std.Vec.view_of(trunc_t_vec), .Png) == .Unknown
+    // Real encoder output: opaque pixels become RGB (color type 2), alpha stays RGBA (type 6).
+    let opaque = image.png_encode(opaque_img())?
+    assert imgv.read_color_type(std.Vec.view_of(opaque), .Png) == .Rgb
+    let translucent = image.png_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(translucent), .Png) == .Rgba
+}
+
+test "read_color_type jpeg components and fixtures" {
+    let enc = image.jpeg_encode(sample_image(), 92u32)?
+    assert imgv.read_color_type(std.Vec.view_of(enc), .Jpeg) == .Rgb
+    let sof1 = build_jpeg_components(1u8, 16u16, 16u16)
+    assert imgv.read_color_type(std.Vec.view_of(sof1), .Jpeg) == .Gray
+    let sof3 = build_jpeg_components(3u8, 16u16, 16u16)
+    assert imgv.read_color_type(std.Vec.view_of(sof3), .Jpeg) == .Rgb
+    let sof4 = build_jpeg_components(4u8, 16u16, 16u16)
+    assert imgv.read_color_type(std.Vec.view_of(sof4), .Jpeg) == .Cmyk
+    // Probe rejects 2-component SOF and truncated headers.
+    let sof2 = build_jpeg_components(2u8, 16u16, 16u16)
+    assert imgv.read_color_type(std.Vec.view_of(sof2), .Jpeg) == .Unknown
+    let sof4v: [u8] = std.Vec.view_of(sof4)
+    assert imgv.read_color_type(sof4v[0u64..20u64], .Jpeg) == .Unknown
+    assert imgv.read_color_type(b"", .Jpeg) == .Unknown
+    assert imgv.read_color_type(b"\xff\xd8", .Jpeg) == .Unknown
+    assert imgv.read_color_type(b"\xff\xd8\xff\xc0\x00\x11\x08\x00\x10\x00\x10\x04", .Jpeg) == .Unknown
+    provide { std.sys.SystemFs } {
+        let rgb = std.sys.Fs.read("testdata/1 copy.jpg")?
+        assert imgv.read_color_type(std.Vec.view_of(rgb), .Jpeg) == .Rgb
+        let cmyk = std.sys.Fs.read("testdata/cmyk_swop.jpg")?
+        assert imgv.read_color_type(std.Vec.view_of(cmyk), .Jpeg) == .Cmyk
+        // big.jpg is a 37.3 MP 4-component CMYK JPEG (SOF component ids C, M, Y, K).
+        let big = std.sys.Fs.read("testdata/big.jpg")?
+        assert imgv.read_color_type(std.Vec.view_of(big), .Jpeg) == .Cmyk
+    }
+}
+
+test "read_color_type gif webp qoi ppm" {
+    // GIF is palette-based by definition: encoder output and bare magic are Indexed.
+    let gif = image.gif_encode(opaque_img())?
+    assert imgv.read_color_type(std.Vec.view_of(gif), .Gif) == .Indexed
+    assert imgv.read_color_type(b"GIF89a", .Gif) == .Indexed
+    assert imgv.read_color_type(b"GIF87a", .Gif) == .Indexed
+    assert imgv.read_color_type(b"GIF89a\x00", .Gif) == .Indexed
+    assert imgv.read_color_type(b"GIF90a", .Gif) == .Unknown
+    assert imgv.read_color_type(b"GIF8", .Gif) == .Unknown
+    assert imgv.read_color_type(b"", .Gif) == .Unknown
+
+    // WebP: opaque encoder output is RGB, alpha stays RGBA; synthetic VP8L headers cover both.
+    let webp_opaque = image.webp_encode(opaque_img())?
+    assert imgv.read_color_type(std.Vec.view_of(webp_opaque), .Webp) == .Rgb
+    let webp_alpha = image.webp_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(webp_alpha), .Webp) == .Rgba
+    let vp8l = build_webp_vp8l(false)
+    assert imgv.read_color_type(std.Vec.view_of(vp8l), .Webp) == .Rgb
+    let vp8la = build_webp_vp8l(true)
+    assert imgv.read_color_type(std.Vec.view_of(vp8la), .Webp) == .Rgba
+    let vp8l_view: [u8] = std.Vec.view_of(vp8l)
+    assert imgv.read_color_type(vp8l_view[0u64..20u64], .Webp) == .Unknown
+    let no_exif = build_webp_no_exif()
+    assert imgv.read_color_type(std.Vec.view_of(no_exif), .Webp) == .Unknown
+    assert imgv.read_color_type(b"RIFF", .Webp) == .Unknown
+    assert imgv.read_color_type(b"", .Webp) == .Unknown
+
+    // QOI: encoder always writes 4 channels; synthetic 3-channel header, and header fallback.
+    let qoi = image.qoi_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(qoi), .Qoi) == .Rgba
+    let q3 = build_qoi(3u8, true)
+    assert imgv.read_color_type(std.Vec.view_of(q3), .Qoi) == .Rgb
+    let q4 = build_qoi(4u8, true)
+    assert imgv.read_color_type(std.Vec.view_of(q4), .Qoi) == .Rgba
+    let q3_noend = build_qoi(3u8, false)
+    assert imgv.read_color_type(std.Vec.view_of(q3_noend), .Qoi) == .Rgb
+    let q2 = build_qoi(2u8, true)
+    assert imgv.read_color_type(std.Vec.view_of(q2), .Qoi) == .Unknown
+    assert imgv.read_color_type(b"qoif", .Qoi) == .Unknown
+    assert imgv.read_color_type(b"", .Qoi) == .Unknown
+
+    // PPM: P3/P6 are RGB; bitmap/gray P1/P2/P4/P5 report Gray via magic.
+    let p6 = std.bytes.Bytes.with_capacity(16u64)
+    p6.push_bytes(b"P6\n1 1\n255\n")
+    p6.push_bytes(b"\x01\x02\x03")
+    let p6_vec = p6.into_vec()
+    assert imgv.read_color_type(std.Vec.view_of(p6_vec), .Ppm) == .Rgb
+    assert imgv.read_color_type(b"P3\n1 1\n255\n1 2 3\n", .Ppm) == .Rgb
+    let ppm = image.ppm_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(ppm), .Ppm) == .Rgb
+    assert imgv.read_color_type(b"P5", .Ppm) == .Gray
+    assert imgv.read_color_type(b"P5\n1 1\n255\n\x80", .Ppm) == .Gray
+    assert imgv.read_color_type(b"P1", .Ppm) == .Gray
+    assert imgv.read_color_type(b"P2", .Ppm) == .Gray
+    assert imgv.read_color_type(b"P4", .Ppm) == .Gray
+    assert imgv.read_color_type(b"P7", .Ppm) == .Unknown
+    assert imgv.read_color_type(b"P0", .Ppm) == .Unknown
+    assert imgv.read_color_type(b"P", .Ppm) == .Unknown
+    assert imgv.read_color_type(b"", .Ppm) == .Unknown
+}
+
+test "read_color_type bmp" {
+    let enc = image.bmp_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(enc), .Bmp) == .Rgba
+    let v4 = build_bmp_v4_alpha()
+    assert imgv.read_color_type(std.Vec.view_of(v4), .Bmp) == .Rgba
+    // Clearing the alpha mask (high byte of the u32 LE at +66) drops a V4 BI_BITFIELDS image to RGB.
+    let no_alpha = build_bmp_v4_alpha()
+    no_alpha[69] = 0u8
+    assert imgv.read_color_type(std.Vec.view_of(no_alpha), .Bmp) == .Rgb
+    for bits in [1u16, 4u16, 8u16] {
+        let b = build_bmp_bits(bits)
+        assert imgv.read_color_type(std.Vec.view_of(b), .Bmp) == .Indexed
+    }
+    for bits in [16u16, 24u16] {
+        let b = build_bmp_bits(bits)
+        assert imgv.read_color_type(std.Vec.view_of(b), .Bmp) == .Rgb
+    }
+    // 32-bit BI_RGB (40-byte header, no alpha mask) is RGB, not RGBA.
+    let b32 = build_bmp_bits(32u16)
+    assert imgv.read_color_type(std.Vec.view_of(b32), .Bmp) == .Rgb
+    let b8 = build_bmp_bits(8u16)
+    let b8v: [u8] = std.Vec.view_of(b8)
+    assert imgv.read_color_type(b8v[0u64..30u64], .Bmp) == .Unknown
+    assert imgv.read_color_type(b"BM", .Bmp) == .Unknown
+    assert imgv.read_color_type(b"", .Bmp) == .Unknown
+}
+
+test "read_color_type tga headers and encoder" {
+    let gray = image.tga_encode(sample_image(), image.TgaEncodeOptions { color: .Gray })?
+    assert imgv.read_color_type(std.Vec.view_of(gray), .Tga) == .Gray
+    let rgb = image.tga_encode(sample_image(), image.TgaEncodeOptions { color: .Rgb })?
+    assert imgv.read_color_type(std.Vec.view_of(rgb), .Tga) == .Rgb
+    let rgba = image.tga_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(rgba), .Tga) == .Rgba
+    let gray_rle = image.tga_encode(sample_image(), image.TgaEncodeOptions { color: .Gray, compression: .Rle })?
+    assert imgv.read_color_type(std.Vec.view_of(gray_rle), .Tga) == .Gray
+    let rgb_rle = image.tga_encode(sample_image(), image.TgaEncodeOptions { color: .Rgb, compression: .Rle })?
+    assert imgv.read_color_type(std.Vec.view_of(rgb_rle), .Tga) == .Rgb
+    let rgba_rle = image.tga_encode(sample_image(), image.TgaEncodeOptions { color: .Rgba, compression: .Rle })?
+    assert imgv.read_color_type(std.Vec.view_of(rgba_rle), .Tga) == .Rgba
+    // Legacy 18-byte headers without a TGA 2.0 footer.
+    assert imgv.read_color_type(build_tga_legacy(2u8, 1u16, 1u16, 24u8, 0u8), .Tga) == .Rgb
+    assert imgv.read_color_type(build_tga_legacy(2u8, 1u16, 1u16, 32u8, 8u8), .Tga) == .Rgba
+    assert imgv.read_color_type(build_tga_legacy(2u8, 1u16, 1u16, 32u8, 0u8), .Tga) == .Rgb
+    assert imgv.read_color_type(build_tga_legacy(2u8, 1u16, 1u16, 15u8, 0u8), .Tga) == .Rgb
+    assert imgv.read_color_type(build_tga_legacy(2u8, 1u16, 1u16, 16u8, 0u8), .Tga) == .Rgb
+    assert imgv.read_color_type(build_tga_legacy(10u8, 1u16, 1u16, 24u8, 0u8), .Tga) == .Rgb
+    assert imgv.read_color_type(build_tga_legacy(1u8, 1u16, 1u16, 8u8, 0u8), .Tga) == .Indexed
+    assert imgv.read_color_type(build_tga_legacy(9u8, 1u16, 1u16, 8u8, 0u8), .Tga) == .Indexed
+    assert imgv.read_color_type(build_tga_legacy(3u8, 1u16, 1u16, 8u8, 0u8), .Tga) == .Gray
+    assert imgv.read_color_type(build_tga_legacy(3u8, 1u16, 1u16, 16u8, 8u8), .Tga) == .GrayAlpha
+    assert imgv.read_color_type(build_tga_legacy(3u8, 1u16, 1u16, 16u8, 0u8), .Tga) == .Gray
+    assert imgv.read_color_type(build_tga_legacy(11u8, 1u16, 1u16, 8u8, 0u8), .Tga) == .Gray
+    // Unrecognized kind/depth combinations and zero dimensions.
+    assert imgv.read_color_type(build_tga_legacy(3u8, 1u16, 1u16, 24u8, 0u8), .Tga) == .Unknown
+    assert imgv.read_color_type(build_tga_legacy(2u8, 1u16, 1u16, 8u8, 0u8), .Tga) == .Unknown
+    assert imgv.read_color_type(build_tga_legacy(0u8, 1u16, 1u16, 24u8, 0u8), .Tga) == .Unknown
+    assert imgv.read_color_type(build_tga_legacy(4u8, 1u16, 1u16, 24u8, 0u8), .Tga) == .Unknown
+    assert imgv.read_color_type(build_tga_legacy(2u8, 0u16, 1u16, 24u8, 0u8), .Tga) == .Unknown
+    assert imgv.read_color_type(build_tga_legacy(2u8, 1u16, 0u16, 24u8, 0u8), .Tga) == .Unknown
+    let legacy = build_tga_legacy(2u8, 1u16, 1u16, 24u8, 0u8)
+    let lv: [u8] = std.Vec.view_of(legacy)
+    assert imgv.read_color_type(lv[0u64..17u64], .Tga) == .Unknown
+    assert imgv.read_color_type(b"", .Tga) == .Unknown
+}
+
+test "read_color_type tiff photometric and encoder" {
+    let src = opaque_img()
+    let t_gray = image.tiff_encode(src, image.ColorType.Gray)?
+    assert imgv.read_color_type(std.Vec.view_of(t_gray), .Tiff) == .Gray
+    let t_ga = image.tiff_encode(src, image.ColorType.GrayAlpha)?
+    assert imgv.read_color_type(std.Vec.view_of(t_ga), .Tiff) == .GrayAlpha
+    let t_rgb = image.tiff_encode(src, image.ColorType.Rgb)?
+    assert imgv.read_color_type(std.Vec.view_of(t_rgb), .Tiff) == .Rgb
+    let t_rgba = image.tiff_encode(src)?
+    assert imgv.read_color_type(std.Vec.view_of(t_rgba), .Tiff) == .Rgba
+    for little in [true, false] {
+        let p0 = build_tiff_color(little, 0u16, 1u16, false)
+        assert image.probe(std.Vec.view_of(p0), probe_caps()) is .Some(_)
+        assert imgv.read_color_type(std.Vec.view_of(p0), .Tiff) == .Gray
+        let p1 = build_tiff_color(little, 1u16, 1u16, false)
+        assert image.probe(std.Vec.view_of(p1), probe_caps()) is .Some(_)
+        assert imgv.read_color_type(std.Vec.view_of(p1), .Tiff) == .Gray
+        let ga = build_tiff_color(little, 1u16, 2u16, true)
+        assert image.probe(std.Vec.view_of(ga), probe_caps()) is .Some(_)
+        assert imgv.read_color_type(std.Vec.view_of(ga), .Tiff) == .GrayAlpha
+        let ga0 = build_tiff_color(little, 0u16, 2u16, true)
+        assert imgv.read_color_type(std.Vec.view_of(ga0), .Tiff) == .GrayAlpha
+        let rgb = build_tiff_color(little, 2u16, 3u16, false)
+        assert image.probe(std.Vec.view_of(rgb), probe_caps()) is .Some(_)
+        assert imgv.read_color_type(std.Vec.view_of(rgb), .Tiff) == .Rgb
+        let rgba = build_tiff_color(little, 2u16, 4u16, true)
+        assert image.probe(std.Vec.view_of(rgba), probe_caps()) is .Some(_)
+        assert imgv.read_color_type(std.Vec.view_of(rgba), .Tiff) == .Rgba
+        let pal = build_tiff_color(little, 3u16, 1u16, false)
+        assert image.probe(std.Vec.view_of(pal), probe_caps()) is .Some(_)
+        assert imgv.read_color_type(std.Vec.view_of(pal), .Tiff) == .Indexed
+        // Photometric 4/5/6 are beyond image.probe but still map from tag 262.
+        let cmyk = build_tiff_color(little, 5u16, 4u16, false)
+        assert image.probe(std.Vec.view_of(cmyk), probe_caps()) is .None
+        assert imgv.read_color_type(std.Vec.view_of(cmyk), .Tiff) == .Cmyk
+        let sep = build_tiff_color(little, 4u16, 1u16, false)
+        assert imgv.read_color_type(std.Vec.view_of(sep), .Tiff) == .Gray
+        let ycbcr = build_tiff_color(little, 6u16, 3u16, false)
+        assert imgv.read_color_type(std.Vec.view_of(ycbcr), .Tiff) == .Rgb
+        let other = build_tiff_color(little, 8u16, 1u16, false)
+        assert imgv.read_color_type(std.Vec.view_of(other), .Tiff) == .Unknown
+    }
+    // Missing or wrong-typed tag 262 has no probe-valid fallback channel count here.
+    let no_photo = build_tiff(true, 300u32, 1u32, 300u32, 1u32, 2u16)
+    assert imgv.read_color_type(std.Vec.view_of(no_photo), .Tiff) == .Unknown
+    let wrong_type = std.bytes.Bytes.with_capacity(32u64)
+    wrong_type.push_bytes(b"II")
+    wrong_type.push_u16_le(42u16)
+    wrong_type.push_u32_le(8u32)
+    wrong_type.push_u16_le(1u16)
+    wrong_type.push_u16_le(262u16)
+    wrong_type.push_u16_le(4u16)
+    wrong_type.push_u32_le(1u32)
+    wrong_type.push_u32_le(5u32)
+    wrong_type.push_u32_le(0u32)
+    let wrong_vec = wrong_type.into_vec()
+    assert imgv.read_color_type(std.Vec.view_of(wrong_vec), .Tiff) == .Unknown
+    // Malformed headers and IFDs.
+    assert imgv.read_color_type(b"II\x2b\x00\x08\x00\x00\x00", .Tiff) == .Unknown
+    assert imgv.read_color_type(b"II\x2a\x00", .Tiff) == .Unknown
+    assert imgv.read_color_type(b"XX\x2a\x00\x08\x00\x00\x00", .Tiff) == .Unknown
+    assert imgv.read_color_type(b"II\x2a\x00\x08\x00\x00\x00\xff\xff", .Tiff) == .Unknown
+    assert imgv.read_color_type(b"", .Tiff) == .Unknown
+}
+
+test "read_color_type svg and ico" {
+    // SVG is vector regardless of payload; the format label decides.
+    assert imgv.read_color_type(b"", .Svg) == .Vector
+    assert imgv.read_color_type(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>", .Svg) == .Vector
+    assert imgv.read_color_type(b"not svg at all", .Svg) == .Vector
+
+    // Real sample: largest entry is the 64x64 32-bit DIB -> Rgba.
+    provide { std.sys.SystemFs } {
+        let ico = std.sys.Fs.read("testdata/sample.ico")?
+        assert imgv.read_color_type(std.Vec.view_of(ico), .Ico) == .Rgba
+    }
+
+    // Embedded-PNG ICO reuses the PNG reader.
+    let png_gray = build_png_color(0u8, false, false)
+    let ico_png = build_ico_with_payload(16u8, 16u8, png_gray)
+    assert imgv.read_color_type(std.Vec.view_of(ico_png), .Ico) == .Gray
+    let png_rgb = build_png_color(2u8, false, false)
+    let ico_png2 = build_ico_with_payload(16u8, 16u8, png_rgb)
+    assert imgv.read_color_type(std.Vec.view_of(ico_png2), .Ico) == .Rgb
+    let png_bad = build_png_color(2u8, false, false)
+    png_bad[0] = 0u8
+    let ico_png_bad = build_ico_with_payload(16u8, 16u8, png_bad)
+    assert imgv.read_color_type(std.Vec.view_of(ico_png_bad), .Ico) == .Unknown
+
+    // DIB entries: BITMAPINFOHEADER bit count at payload + 14.
+    let d32 = build_ico_dib(32u16)
+    let i32 = build_ico_with_payload(32u8, 32u8, d32)
+    assert imgv.read_color_type(std.Vec.view_of(i32), .Ico) == .Rgba
+    for bits in [16u16, 24u16] {
+        let d = build_ico_dib(bits)
+        let i = build_ico_with_payload(32u8, 32u8, d)
+        assert imgv.read_color_type(std.Vec.view_of(i), .Ico) == .Rgb
+    }
+    for bits in [1u16, 4u16, 8u16] {
+        let d = build_ico_dib(bits)
+        let i = build_ico_with_payload(16u8, 16u8, d)
+        assert imgv.read_color_type(std.Vec.view_of(i), .Ico) == .Indexed
+    }
+    // BITMAPCOREHEADER bit count at payload + 10.
+    let dcore = build_ico_core(24u16)
+    let icore = build_ico_with_payload(16u8, 16u8, dcore)
+    assert imgv.read_color_type(std.Vec.view_of(icore), .Ico) == .Rgb
+    let dcore8 = build_ico_core(8u16)
+    let icore8 = build_ico_with_payload(16u8, 16u8, dcore8)
+    assert imgv.read_color_type(std.Vec.view_of(icore8), .Ico) == .Indexed
+    // Unsupported depths and header sizes.
+    let d7 = build_ico_dib(7u16)
+    let i7 = build_ico_with_payload(16u8, 16u8, d7)
+    assert imgv.read_color_type(std.Vec.view_of(i7), .Ico) == .Unknown
+    let d20 = build_ico_dib_hdr(20u32, 32u16)
+    let i20 = build_ico_with_payload(16u8, 16u8, d20)
+    assert imgv.read_color_type(std.Vec.view_of(i20), .Ico) == .Unknown
+    let dshort = b"\x28\x00\x00\x00"
+    let ishort = build_ico_with_payload(16u8, 16u8, dshort)
+    assert imgv.read_color_type(std.Vec.view_of(ishort), .Ico) == .Unknown
+
+    // Largest-area entry wins; ties keep the first entry.
+    let d8 = build_ico_dib(8u16)
+    let d24 = build_ico_dib(24u16)
+    let pair_a = build_ico_pair(16u8, 16u8, d8, 32u8, 32u8, d24)
+    assert imgv.read_color_type(std.Vec.view_of(pair_a), .Ico) == .Rgb
+    let pair_b = build_ico_pair(32u8, 32u8, d24, 16u8, 16u8, d8)
+    assert imgv.read_color_type(std.Vec.view_of(pair_b), .Ico) == .Rgb
+    let tie_a = build_ico_pair(16u8, 16u8, d8, 16u8, 16u8, d32)
+    assert imgv.read_color_type(std.Vec.view_of(tie_a), .Ico) == .Indexed
+    let tie_b = build_ico_pair(16u8, 16u8, d32, 16u8, 16u8, d8)
+    assert imgv.read_color_type(std.Vec.view_of(tie_b), .Ico) == .Rgba
+    // Width/height byte 0 means 256.
+    let wide_a = build_ico_pair(0u8, 0u8, d24, 64u8, 64u8, d8)
+    assert imgv.read_color_type(std.Vec.view_of(wide_a), .Ico) == .Rgb
+    let wide_b = build_ico_pair(64u8, 64u8, d8, 0u8, 0u8, d24)
+    assert imgv.read_color_type(std.Vec.view_of(wide_b), .Ico) == .Rgb
+    // An entry whose payload runs out of bounds is skipped.
+    let skip_bad = build_ico_pair(64u8, 64u8, d32, 16u8, 16u8, d8)
+    skip_bad[18] = 0xFFu8
+    skip_bad[19] = 0xFFu8
+    skip_bad[20] = 0xFFu8
+    skip_bad[21] = 0xFFu8
+    assert imgv.read_color_type(std.Vec.view_of(skip_bad), .Ico) == .Indexed
+    // Type 2 (CUR) uses the same directory and payload rules.
+    let cur = build_ico_with_payload(16u8, 16u8, d24)
+    cur[2] = 2u8
+    assert imgv.read_color_type(std.Vec.view_of(cur), .Ico) == .Rgb
+    // Malformed directories and payloads.
+    assert imgv.read_color_type(b"", .Ico) == .Unknown
+    assert imgv.read_color_type(b"\x00\x00\x01\x00", .Ico) == .Unknown
+    let bad_res = build_ico_with_payload(16u8, 16u8, d24)
+    bad_res[0] = 1u8
+    assert imgv.read_color_type(std.Vec.view_of(bad_res), .Ico) == .Unknown
+    let bad_type = build_ico_with_payload(16u8, 16u8, d24)
+    bad_type[2] = 3u8
+    assert imgv.read_color_type(std.Vec.view_of(bad_type), .Ico) == .Unknown
+    let zero_count = build_ico_with_payload(16u8, 16u8, d24)
+    zero_count[4] = 0u8
+    zero_count[5] = 0u8
+    assert imgv.read_color_type(std.Vec.view_of(zero_count), .Ico) == .Unknown
+    let short_dir = build_ico_with_payload(16u8, 16u8, d24)
+    short_dir[4] = 2u8
+    let short_dir_view: [u8] = std.Vec.view_of(short_dir)
+    assert imgv.read_color_type(short_dir_view[0u64..22u64], .Ico) == .Unknown
+    let oob = build_ico_with_payload(16u8, 16u8, d24)
+    oob[18] = 0xFFu8
+    oob[19] = 0xFFu8
+    oob[20] = 0xFFu8
+    oob[21] = 0xFFu8
+    assert imgv.read_color_type(std.Vec.view_of(oob), .Ico) == .Unknown
+    let empty_payload = build_ico_with_payload(16u8, 16u8, b"")
+    assert imgv.read_color_type(std.Vec.view_of(empty_payload), .Ico) == .Unknown
+}
+
+test "read_color_type avif heic" {
+    provide { std.sys.SystemFs } {
+        let fox = std.sys.Fs.read("testdata/fox.profile0.8bpc.yuv420.avif")?
+        assert imgv.read_color_type(std.Vec.view_of(fox), .Avif) == .Rgb
+        let hato = std.sys.Fs.read("testdata/hato.profile0.8bpc.yuv420.avif")?
+        assert imgv.read_color_type(std.Vec.view_of(hato), .Avif) == .Rgb
+        let heic = std.sys.Fs.read("testdata/sample.heic")?
+        assert imgv.read_color_type(std.Vec.view_of(heic), .Heic) == .Rgb
+    }
+    let p1 = iso_pixi(1u8)
+    let f1 = iso_avif_with(std.Vec.view_of(p1))
+    assert imgv.read_color_type(std.Vec.view_of(f1), .Avif) == .Gray
+    let aux_alpha = iso_auxc(true)
+    let p1a_kids = iso_join(std.Vec.view_of(p1), std.Vec.view_of(aux_alpha))
+    let f1a = iso_avif_with(std.Vec.view_of(p1a_kids))
+    assert imgv.read_color_type(std.Vec.view_of(f1a), .Heic) == .GrayAlpha
+    let p2 = iso_pixi(2u8)
+    let f2 = iso_avif_with(std.Vec.view_of(p2))
+    assert imgv.read_color_type(std.Vec.view_of(f2), .Avif) == .GrayAlpha
+    let p3 = iso_pixi(3u8)
+    let f3 = iso_avif_with(std.Vec.view_of(p3))
+    assert imgv.read_color_type(std.Vec.view_of(f3), .Avif) == .Rgb
+    let p3a_kids = iso_join(std.Vec.view_of(p3), std.Vec.view_of(aux_alpha))
+    let f3a = iso_avif_with(std.Vec.view_of(p3a_kids))
+    assert imgv.read_color_type(std.Vec.view_of(f3a), .Avif) == .Rgba
+    // auxC before pixi is still scanned.
+    let a3_kids = iso_join(std.Vec.view_of(aux_alpha), std.Vec.view_of(p3))
+    let fa3 = iso_avif_with(std.Vec.view_of(a3_kids))
+    assert imgv.read_color_type(std.Vec.view_of(fa3), .Heic) == .Rgba
+    let p4 = iso_pixi(4u8)
+    let f4 = iso_avif_with(std.Vec.view_of(p4))
+    assert imgv.read_color_type(std.Vec.view_of(f4), .Avif) == .Rgba
+    // Non-alpha aux_type (hdrgainmap, as in sample.heic) does not add alpha.
+    let aux_hdr = iso_auxc(false)
+    let p3h_kids = iso_join(std.Vec.view_of(p3), std.Vec.view_of(aux_hdr))
+    let f3h = iso_avif_with(std.Vec.view_of(p3h_kids))
+    assert imgv.read_color_type(std.Vec.view_of(f3h), .Avif) == .Rgb
+    // First pixi wins even when a later pixi has a different channel count.
+    let p1b = iso_pixi(1u8)
+    let p3p1_kids = iso_join(std.Vec.view_of(p3), std.Vec.view_of(p1b))
+    let f3p1 = iso_avif_with(std.Vec.view_of(p3p1_kids))
+    assert imgv.read_color_type(std.Vec.view_of(f3p1), .Avif) == .Rgb
+    // No pixi at all.
+    let only_aux = iso_avif_with(std.Vec.view_of(aux_alpha))
+    assert imgv.read_color_type(std.Vec.view_of(only_aux), .Avif) == .Unknown
+    // Invalid channel counts.
+    let p0 = iso_pixi(0u8)
+    let f0 = iso_avif_with(std.Vec.view_of(p0))
+    assert imgv.read_color_type(std.Vec.view_of(f0), .Avif) == .Unknown
+    let p5 = iso_pixi(5u8)
+    let f5 = iso_avif_with(std.Vec.view_of(p5))
+    assert imgv.read_color_type(std.Vec.view_of(f5), .Avif) == .Unknown
+    // Truncated pixi payloads: no channel byte, or bit-depth bytes missing.
+    let empty_pixi = iso_fullbox(b"pixi", b"")
+    let fempty = iso_avif_with(std.Vec.view_of(empty_pixi))
+    assert imgv.read_color_type(std.Vec.view_of(fempty), .Avif) == .Unknown
+    let short_pixi = iso_fullbox(b"pixi", b"\x03")
+    let fshort = iso_avif_with(std.Vec.view_of(short_pixi))
+    assert imgv.read_color_type(std.Vec.view_of(fshort), .Avif) == .Unknown
+    // Malformed child inside ipco (declared size 3 is smaller than the 8-byte header).
+    let bad_child = iso_avif_with(b"\x00\x00\x00\x03pixi")
+    assert imgv.read_color_type(std.Vec.view_of(bad_child), .Avif) == .Unknown
+    // Box size larger than the remaining data, or a truncated file.
+    assert imgv.read_color_type(b"\x00\x00\x00\x64meta", .Avif) == .Unknown
+    let f3v: [u8] = std.Vec.view_of(f3)
+    assert imgv.read_color_type(f3v[0u64..f3v.len() - 4u64], .Avif) == .Unknown
+    assert imgv.read_color_type(b"\x00\x00\x00\x08ftyp", .Avif) == .Unknown
+    assert imgv.read_color_type(b"", .Avif) == .Unknown
+    assert imgv.read_color_type(b"\xff\xd8", .Heic) == .Unknown
+    // meta without children, iprp without ipco.
+    let empty_meta = iso_fullbox(b"meta", b"")
+    assert imgv.read_color_type(std.Vec.view_of(empty_meta), .Avif) == .Unknown
+    let empty_iprp = iso_box(b"iprp", b"")
+    let meta_no_ipco = iso_fullbox(b"meta", std.Vec.view_of(empty_iprp))
+    assert imgv.read_color_type(std.Vec.view_of(meta_no_ipco), .Heic) == .Unknown
+    // 64-bit largesize meta box (16-byte header) and size-0 meta box (to end of parent).
+    let ipco_l = iso_box(b"ipco", std.Vec.view_of(p1))
+    let iprp_l = iso_box(b"iprp", std.Vec.view_of(ipco_l))
+    let lb = std.bytes.Bytes.with_capacity(64u64 + iprp_l.len())
+    lb.push_u32_be(1u32)
+    lb.push_bytes(b"meta")
+    lb.push_u64_be(16u64 + 4u64 + iprp_l.len())
+    lb.push_bytes(b"\x00\x00\x00\x00")
+    lb.push_bytes(std.Vec.view_of(iprp_l))
+    let large = lb.into_vec()
+    assert imgv.read_color_type(std.Vec.view_of(large), .Avif) == .Gray
+    let zb = std.bytes.Bytes.with_capacity(64u64 + iprp_l.len())
+    zb.push_u32_be(0u32)
+    zb.push_bytes(b"meta")
+    zb.push_bytes(b"\x00\x00\x00\x00")
+    zb.push_bytes(std.Vec.view_of(iprp_l))
+    let zero_box = zb.into_vec()
+    assert imgv.read_color_type(std.Vec.view_of(zero_box), .Heic) == .Gray
+    // Largesize smaller than its 16-byte header is rejected.
+    let short_large = std.bytes.Bytes.with_capacity(24u64)
+    short_large.push_u32_be(1u32)
+    short_large.push_bytes(b"meta")
+    short_large.push_u64_be(8u64)
+    short_large.push_bytes(b"\x00\x00\x00\x00")
+    let short_large_vec = short_large.into_vec()
+    assert imgv.read_color_type(std.Vec.view_of(short_large_vec), .Avif) == .Unknown
+}
+
+test "read_color_type unsupported garbage and short inputs" {
+    let png = build_png_color(2u8, false, false)
+    // Empty, garbage and short inputs never trap and report Unknown for every raster format.
+    for f in [imgv.Format.Png, imgv.Format.Jpeg, imgv.Format.Gif, imgv.Format.Bmp, imgv.Format.Webp,
+        imgv.Format.Qoi, imgv.Format.Ppm, imgv.Format.Tga, imgv.Format.Tiff, imgv.Format.Ico,
+        imgv.Format.Avif, imgv.Format.Heic, imgv.Format.Unknown] {
+        assert imgv.read_color_type(b"", f) == .Unknown
+        assert imgv.read_color_type(b"garbage bytes that are not an image", f) == .Unknown
+        assert imgv.read_color_type(b"\xff", f) == .Unknown
+        assert imgv.read_color_type(b"\xff\xd8", f) == .Unknown
+    }
+    // Valid PNG bytes read under any other format do not count as that format.
+    for f in [imgv.Format.Jpeg, imgv.Format.Gif, imgv.Format.Bmp, imgv.Format.Webp,
+        imgv.Format.Qoi, imgv.Format.Ppm, imgv.Format.Tga, imgv.Format.Tiff, imgv.Format.Ico,
+        imgv.Format.Avif, imgv.Format.Heic, imgv.Format.Unknown] {
+        assert imgv.read_color_type(png, f) == .Unknown
+    }
+    assert imgv.read_color_type(b"", .Svg) == .Vector
+    assert imgv.read_color_type(b"garbage bytes that are not an image", .Svg) == .Vector
+}
+
+test "read_color_type encoder defaults" {
+    let opaque = opaque_img()
+    let png_o = image.png_encode(opaque_img())?
+    assert imgv.read_color_type(std.Vec.view_of(png_o), .Png) == .Rgb
+    let png_a = image.png_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(png_a), .Png) == .Rgba
+    let jpg_o = image.jpeg_encode(opaque_img(), 92u32)?
+    assert imgv.read_color_type(std.Vec.view_of(jpg_o), .Jpeg) == .Rgb
+    let jpg_a = image.jpeg_encode(sample_image(), 92u32)?
+    assert imgv.read_color_type(std.Vec.view_of(jpg_a), .Jpeg) == .Rgb
+    let gif = image.gif_encode(opaque)?
+    assert imgv.read_color_type(std.Vec.view_of(gif), .Gif) == .Indexed
+    let bmp_o = image.bmp_encode(opaque)?
+    assert imgv.read_color_type(std.Vec.view_of(bmp_o), .Bmp) == .Rgba
+    let bmp_a = image.bmp_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(bmp_a), .Bmp) == .Rgba
+    let webp_o = image.webp_encode(opaque)?
+    assert imgv.read_color_type(std.Vec.view_of(webp_o), .Webp) == .Rgb
+    let webp_a = image.webp_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(webp_a), .Webp) == .Rgba
+    let qoi_o = image.qoi_encode(opaque)?
+    assert imgv.read_color_type(std.Vec.view_of(qoi_o), .Qoi) == .Rgba
+    let qoi_a = image.qoi_encode(sample_image())?
+    assert imgv.read_color_type(std.Vec.view_of(qoi_a), .Qoi) == .Rgba
+    let ppm_o = image.ppm_encode(opaque)?
+    assert imgv.read_color_type(std.Vec.view_of(ppm_o), .Ppm) == .Rgb
+    let tga_o = image.tga_encode(opaque)?
+    assert imgv.read_color_type(std.Vec.view_of(tga_o), .Tga) == .Rgba
+    let tga_rgb = image.tga_encode(opaque, image.TgaEncodeOptions { color: .Rgb })?
+    assert imgv.read_color_type(std.Vec.view_of(tga_rgb), .Tga) == .Rgb
+    let tga_gray = image.tga_encode(opaque, image.TgaEncodeOptions { color: .Gray })?
+    assert imgv.read_color_type(std.Vec.view_of(tga_gray), .Tga) == .Gray
+    let tiff_o = image.tiff_encode(opaque)?
+    assert imgv.read_color_type(std.Vec.view_of(tiff_o), .Tiff) == .Rgba
+    let tiff_rgb = image.tiff_encode(opaque, image.ColorType.Rgb)?
+    assert imgv.read_color_type(std.Vec.view_of(tiff_rgb), .Tiff) == .Rgb
+    let tiff_gray = image.tiff_encode(opaque, image.ColorType.Gray)?
+    assert imgv.read_color_type(std.Vec.view_of(tiff_gray), .Tiff) == .Gray
+    let tiff_ga = image.tiff_encode(opaque, image.ColorType.GrayAlpha)?
+    assert imgv.read_color_type(std.Vec.view_of(tiff_ga), .Tiff) == .GrayAlpha
+}

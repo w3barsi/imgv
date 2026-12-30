@@ -1,0 +1,75 @@
+namespace imgv_tests
+
+fn tiny_bytes() -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push(120u8)
+    v
+}
+
+test "parent_dir handles slashes, roots and bare names" {
+    assert imgv.parent_dir("C:\\pics\\a.png") == "C:\\pics"
+    assert imgv.parent_dir("C:/pics/sub/a.png") == "C:/pics/sub"
+    assert imgv.parent_dir("C:\\a.png") == "C:\\"
+    assert imgv.parent_dir("a.png") == "."
+    assert imgv.parent_dir("/a.png") == "/"
+    assert imgv.parent_dir("C:rel.png") == "C:"
+    assert imgv.parent_dir("a\\b\\c.png") == "a\\b"
+    assert imgv.parent_dir("C:\\") == "C:\\"
+}
+
+test "folder scan sorts naturally, filters extensions and wraps navigation" {
+    provide { std.sys.SystemFs } {
+        let dir = "testdata/folder_case_tmp"
+        let _ = try { std.sys.Fs.remove_tree(dir)? }
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("testdata/folder_case_tmp/sub")?
+        std.sys.Fs.write("testdata/folder_case_tmp/img10.png", tiny_bytes())?
+        std.sys.Fs.write("testdata/folder_case_tmp/img2.png", tiny_bytes())?
+        std.sys.Fs.write("testdata/folder_case_tmp/img1.PNG", tiny_bytes())?
+        std.sys.Fs.write("testdata/folder_case_tmp/note.txt", tiny_bytes())?
+        std.sys.Fs.write("testdata/folder_case_tmp/sub/inner.png", tiny_bytes())?
+        std.sys.Fs.write("testdata/folder_case_tmp/zebra.dat", tiny_bytes())?
+
+        let f = imgv.Folder.scan("testdata/folder_case_tmp/img2.png")
+        assert f.len() == 3u64
+        assert imgv.base_name(f.paths[0]) == "img1.PNG"
+        assert imgv.base_name(f.paths[1]) == "img2.png"
+        assert imgv.base_name(f.paths[2]) == "img10.png"
+        assert f.index == .Some(1u64)
+        assert imgv.Folder.position_text(f) == "2 / 3"
+
+        let next = imgv.Folder.step_index(f, 1i64) ?? 999u64
+        assert next == 2u64
+        let wrap = imgv.Folder.step_index(f, 2i64) ?? 999u64
+        assert wrap == 0u64
+        let prev = imgv.Folder.step_index(f, -1i64) ?? 999u64
+        assert prev == 0u64
+        let wrap_prev = imgv.Folder.step_index(f, -2i64) ?? 999u64
+        assert wrap_prev == 2u64
+
+        // A file with an unrecognized extension stays navigable and sorts by name.
+        let z = imgv.Folder.scan("testdata/folder_case_tmp/zebra.dat")
+        assert z.len() == 4u64
+        assert imgv.base_name(z.paths[3]) == "zebra.dat"
+        assert z.index == .Some(3u64)
+
+        // Missing directory: the file itself is still listed.
+        let m = imgv.Folder.scan("testdata/no_such_dir_tmp/only.png")
+        assert m.len() == 1u64
+        assert m.index == .Some(0u64)
+        assert imgv.base_name(m.paths[0]) == "only.png"
+
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "folder scan finds the sample images in testdata" {
+    provide { std.sys.SystemFs } {
+        let f = imgv.Folder.scan("testdata/sample.ico")
+        // The four committed samples are all recognized image files.
+        assert f.len() >= 4u64
+        let cur = imgv.Folder.path_at(f, f.index ?? 0u64)
+        assert imgv.base_name(cur) == "sample.ico"
+        assert f.index is .Some(_)
+    }
+}

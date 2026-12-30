@@ -1,0 +1,11 @@
+/// imgv — a fast, format-broad Windows image viewer built on Blood's native UI.
+///
+/// Entry point: `imgv [file]`. See `imgv.run_app` in app.blood for the Runner loop and
+/// `imgv.print_help` for the command-line switches.
+namespace imgv
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, windesk.Host.Live, windesk.DesktopSys, imgv.Wic } {
+        imgv.run_app()
+    }
+}

@@ -1,0 +1,134 @@
+/// Vector toolbar icon buttons drawn on a `ui.canvas` (SF Symbol icons do not render on Windows).
+namespace imgv
+
+/// Glyph drawn by `icon_button`.
+@derive(Eq, Show, Copy)
+pub enum ToolIcon { RotateCw, RotateCcw, FlipHorizontal, FlipVertical }
+
+// 32 x 28 pt button box and glyph geometry, in canvas-local points (origin top-left, y down).
+priv const ICON_W: f32 = 32.0
+priv const ICON_H: f32 = 28.0
+priv const ICON_CX: f32 = 16.0
+priv const ICON_CY: f32 = 14.0
+priv const ICON_STROKE: f32 = 2.0
+priv const PI: f32 = 3.1415927
+// Rotate glyph: 270-degree arc of radius 8.5 with a filled arrowhead at its end.
+priv const ROT_RADIUS: f32 = 8.5
+priv const ARROW_LEN: f32 = 4.8
+priv const ARROW_BACK: f32 = 1.0
+priv const ARROW_HALF: f32 = 3.6
+// Flip glyph: mirror bar plus a filled triangle on one side and an outlined one on the other.
+priv const FLIP_BAR_HALF: f32 = 10.0
+priv const FLIP_APEX: f32 = 11.0
+priv const FLIP_BASE: f32 = 3.5
+priv const FLIP_HALF: f32 = 6.5
+
+/// Filled arrowhead `(tip, base_a, base_b)` at the end of the rotate arc in the 32x28 box.
+/// Clockwise (`ccw == false`) sweeps the arc clockwise on screen (angles grow with y down) and
+/// ends upper-left with the tip pointing up-right; counter-clockwise is its horizontal mirror.
+priv fn rotary_arrow(ccw: bool) -> (ui.canvas.Pt, ui.canvas.Pt, ui.canvas.Pt) {
+    let a_end: f32 = if ccw { -PI / 6.0 } else { PI * 7.0 / 6.0 }
+    let dir: f32 = if ccw { -1.0 } else { 1.0 }
+    let ca = std.f32.cos(a_end)
+    let sa = std.f32.sin(a_end)
+    let px = ICON_CX + ROT_RADIUS * ca
+    let py = ICON_CY + ROT_RADIUS * sa
+    let tx = -dir * sa
+    let ty = dir * ca
+    let tip = ui.canvas.Pt.new(px + tx * ARROW_LEN, py + ty * ARROW_LEN)
+    let bx = px - tx * ARROW_BACK
+    let by = py - ty * ARROW_BACK
+    let a = ui.canvas.Pt.new(bx + ca * ARROW_HALF, by + sa * ARROW_HALF)
+    let b = ui.canvas.Pt.new(bx - ca * ARROW_HALF, by - sa * ARROW_HALF)
+    (tip, a, b)
+}
+
+priv fn paint_rotary(mut c: ui.canvas.Ctx, ccw: bool, st: ui.canvas.StrokeStyle) {
+    let center = ui.canvas.Pt.new(ICON_CX, ICON_CY)
+    let a0: f32 = if ccw { PI * 4.0 / 3.0 } else { -PI / 3.0 }
+    let a1: f32 = if ccw { -PI / 6.0 } else { PI * 7.0 / 6.0 }
+    c.arc(center, ROT_RADIUS, a0, a1, st)
+    let (tip, a, b) = rotary_arrow(ccw)
+    c.tri_solid(tip, a, b, st.ink, 0u32)
+}
+
+priv fn paint_flip(mut c: ui.canvas.Ctx, horizontal: bool, ink: ui.Color, st: ui.canvas.StrokeStyle) {
+    if horizontal {
+        // Left/right mirror: vertical center bar, filled left triangle, outlined right triangle.
+        c.line(ui.canvas.Pt.new(ICON_CX, ICON_CY - FLIP_BAR_HALF), ui.canvas.Pt.new(ICON_CX, ICON_CY + FLIP_BAR_HALF), st)
+        let apex = ui.canvas.Pt.new(ICON_CX - FLIP_APEX, ICON_CY)
+        let b0 = ui.canvas.Pt.new(ICON_CX - FLIP_BASE, ICON_CY - FLIP_HALF)
+        let b1 = ui.canvas.Pt.new(ICON_CX - FLIP_BASE, ICON_CY + FLIP_HALF)
+        c.tri_solid(apex, b0, b1, ink, 0u32)
+        let ra = ui.canvas.Pt.new(ICON_CX + FLIP_APEX, ICON_CY)
+        let rb0 = ui.canvas.Pt.new(ICON_CX + FLIP_BASE, ICON_CY - FLIP_HALF)
+        let rb1 = ui.canvas.Pt.new(ICON_CX + FLIP_BASE, ICON_CY + FLIP_HALF)
+        c.line(rb0, ra, st)
+        c.line(ra, rb1, st)
+        c.line(rb1, rb0, st)
+    } else {
+        // Top/bottom mirror: horizontal center bar, filled top triangle, outlined bottom triangle.
+        c.line(ui.canvas.Pt.new(ICON_CX - FLIP_BAR_HALF, ICON_CY), ui.canvas.Pt.new(ICON_CX + FLIP_BAR_HALF, ICON_CY), st)
+        let apex = ui.canvas.Pt.new(ICON_CX, ICON_CY - FLIP_APEX)
+        let b0 = ui.canvas.Pt.new(ICON_CX - FLIP_HALF, ICON_CY - FLIP_BASE)
+        let b1 = ui.canvas.Pt.new(ICON_CX + FLIP_HALF, ICON_CY - FLIP_BASE)
+        c.tri_solid(apex, b0, b1, ink, 0u32)
+        let ba = ui.canvas.Pt.new(ICON_CX, ICON_CY + FLIP_APEX)
+        let bb0 = ui.canvas.Pt.new(ICON_CX - FLIP_HALF, ICON_CY + FLIP_BASE)
+        let bb1 = ui.canvas.Pt.new(ICON_CX + FLIP_HALF, ICON_CY + FLIP_BASE)
+        c.line(bb0, ba, st)
+        c.line(ba, bb1, st)
+        c.line(bb1, bb0, st)
+    }
+}
+
+/// Paints `icon` into a 32x28 canvas box in `ink`: one arc stroke or four line strokes, plus one
+/// filled triangle (well inside the 256-stroke / 128-triangle budget of one canvas).
+priv fn paint_icon(mut c: ui.canvas.Ctx, icon: ToolIcon, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: ICON_STROKE, ink, caps: ui.CAP_ROUND }
+    match icon {
+        ToolIcon.RotateCw => paint_rotary(mut c, false, st)
+        ToolIcon.RotateCcw => paint_rotary(mut c, true, st)
+        ToolIcon.FlipHorizontal => paint_flip(mut c, true, ink, st)
+        ToolIcon.FlipVertical => paint_flip(mut c, false, ink, st)
+    }
+}
+
+/// Fixed-size (32 wide x 28 tall pt) clickable toolbar icon button.
+///
+/// `style` carries the resting fill, hover/pressed fills, border, and corner radius exactly as for
+/// `View.button_styled`; any `pad` on it is overridden to zero so the 32x28 glyph fills the button,
+/// and the button's own id becomes the keyboard focus-ring anchor. The glyph is painted in `ink`
+/// on a decorative `View.canvas_static`. Because a canvas leaf is a `Spacer` node, which neither
+/// paints a background quad nor takes hover/pressed fills, the styled clickable control is a
+/// zero-pad 32x28 column wrapping the canvas: it gets the hover/pressed fill, a Button
+/// accessibility role, `label` as its accessible name, and Enter activation (Space is bound
+/// app-wide to Next in imgv, so it navigates rather than activating a focused button).
+pub fn icon_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    icon: ToolIcon,
+    style: ui.StyleId,
+    ink: ui.Color,
+    move msg: Msg,
+) {
+    let id = v.scope_id().child(key)
+    let base = v.lookup_style(style)
+    let st = v.style(ui.Style { focus_for: id, ..base })
+    let b = ui.Box {
+        style: st
+        w: .Fixed { pt: ICON_W }
+        h: .Fixed { pt: ICON_H }
+        gap: 0.0
+        pad: ui.Insets.zero()
+        align: .Center
+        justify: .Center
+    }
+    v.col(key, b) { mut cv =>
+        cv.canvas_static("glyph", ui.Size { w: ICON_W, h: ICON_H }, |mut c| paint_icon(mut c, icon, ink))
+        cv.decorative()
+    }
+    v.on_click(move msg)
+    v.describe_label(label)
+}

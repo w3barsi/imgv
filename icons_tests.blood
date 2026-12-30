@@ -1,0 +1,302 @@
+namespace imgv
+
+@derive(Eq, Show, Copy)
+priv enum IconTestMsg { RotateCw, RotateCcw, FlipH, FlipV }
+
+@derive(Copy)
+priv struct IconTestApp {
+    last: Option<IconTestMsg> = .None
+    clicks: u64 = 0u64
+}
+
+priv fn near(a: f32, b: f32) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) < 0.001
+}
+
+priv fn test_btn_style(mut v: ui.View<IconTestMsg>) -> ui.StyleId {
+    // Deliberately shaped like app.blood's toolbar `btn` style (pad 10/5 included): the button
+    // must override the padding so the 32x28 glyph fills the 32x28 box.
+    v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x20242cu32, 1.0))
+        hover_bg: .Some(ui.Color.from_rgb(0x30363fu32, 1.0))
+        pressed_bg: .Some(ui.Color.from_rgb(0x454e5au32, 1.0))
+        border: .Some(ui.Color.from_rgb(0x555b66u32, 1.0))
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+}
+
+priv fn icon_test_draw(_s: IconTestApp, mut v: ui.View<IconTestMsg>) {
+    let btn = test_btn_style(mut v)
+    let ink = ui.Color.from_rgb(0xf4f4f5u32, 1.0)
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x18181bu32, 1.0)) })
+    v.row("bar", ui.Box { style: bar, w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 28.0 }, gap: 6.0 }) { mut cv =>
+        icon_button(mut cv, "rotcw", "Rotate clockwise", .RotateCw, btn, ink, IconTestMsg.RotateCw)
+        icon_button(mut cv, "rotccw", "Rotate counterclockwise", .RotateCcw, btn, ink, IconTestMsg.RotateCcw)
+        icon_button(mut cv, "fliph", "Flip horizontally", .FlipHorizontal, btn, ink, IconTestMsg.FlipH)
+        icon_button(mut cv, "flipv", "Flip vertically", .FlipVertical, btn, ink, IconTestMsg.FlipV)
+    }
+}
+
+priv fn icon_test_on(mut s: IconTestApp, move msg: IconTestMsg, move cmds: ui.Cmds<IconTestMsg>) -> ui.Cmds<IconTestMsg> {
+    s.last = .Some(msg)
+    s.clicks += 1u64
+    cmds
+}
+
+priv fn test_ctx() -> ui.canvas.Ctx {
+    ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 32.0, 28.0), 0u64)
+}
+
+test "paint_icon emits an arc or four strokes plus one filled triangle per icon" {
+    let ink = ui.Color.from_rgb(0xffffffffu32, 1.0)
+    for icon in [ToolIcon.RotateCw, ToolIcon.RotateCcw] {
+        let c = test_ctx()
+        paint_icon(mut c, icon, ink)
+        assert ui.canvas.Ctx.len(c) == 1u64
+        assert ui.canvas.Ctx.tri_len(c) == 1u64
+        assert ui.canvas.Ctx.dropped(c) == 0u64
+    }
+    for icon in [ToolIcon.FlipHorizontal, ToolIcon.FlipVertical] {
+        let c = test_ctx()
+        paint_icon(mut c, icon, ink)
+        assert ui.canvas.Ctx.len(c) == 4u64
+        assert ui.canvas.Ctx.tri_len(c) == 1u64
+        assert ui.canvas.Ctx.dropped(c) == 0u64
+    }
+}
+
+test "rotate arrowheads mirror horizontally and stay inside the 32x28 box" {
+    let (cw_tip, cw_a, cw_b) = rotary_arrow(false)
+    let (ccw_tip, ccw_a, ccw_b) = rotary_arrow(true)
+    // Mirror symmetry about the vertical center line x = 16.
+    assert near(cw_tip.x + ccw_tip.x, 32.0) && near(cw_tip.y, ccw_tip.y)
+    assert near(cw_a.x + ccw_a.x, 32.0) && near(cw_a.y, ccw_a.y)
+    assert near(cw_b.x + ccw_b.x, 32.0) && near(cw_b.y, ccw_b.y)
+    // Clockwise ends upper-left (210 degrees) and points up-right; counter-clockwise is mirrored.
+    let end_x: f32 = ICON_CX + ROT_RADIUS * std.f32.cos(PI * 7.0 / 6.0)
+    let end_y: f32 = ICON_CY + ROT_RADIUS * std.f32.sin(PI * 7.0 / 6.0)
+    assert cw_tip.x > end_x && cw_tip.y < end_y
+    assert ccw_tip.x < 32.0 - end_x && ccw_tip.y < end_y
+    for p in [cw_tip, cw_a, cw_b, ccw_tip, ccw_a, ccw_b] {
+        assert p.x > 1.0 && p.x < 31.0 && p.y > 1.0 && p.y < 27.0
+    }
+}
+
+priv fn sem_label_is(w: ui.Scene<IconTestMsg>, sem: ui.engine.Sem, want: str) -> bool {
+    if sem.label_len.to_u64() != want.len() { return false }
+    let bytes = w.a11y.curr.name_bytes()
+    let from = sem.label_at.to_u64()
+    for i in 0..want.len() {
+        if bytes[from + i] != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn button_ok(w: ui.Scene<IconTestMsg>, id: ui.Id, label: str) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    let .Some(g) = w.rect_of(id.child("glyph")) else { return false }
+    if !near(r.w, 32.0) || !near(r.h, 28.0) { return false }
+    if !near(g.x, r.x) || !near(g.y, r.y) || !near(g.w, 32.0) || !near(g.h, 28.0) { return false }
+    let .Some(sem) = ui.engine.Access.node(w.a11y, id) else { return false }
+    if !(sem.role == .Button) { return false }
+    sem_label_is(w, sem, label)
+}
+
+priv fn btn_center(w: ui.Scene<IconTestMsg>, id: ui.Id) -> (f32, f32) {
+    let .Some(r) = w.rect_of(id) else { assert false; return (0.0, 0.0) }
+    (r.x + r.w * 0.5, r.y + r.h * 0.5)
+}
+
+priv fn click_icon(mut w: ui.Scene<IconTestMsg>, mut app: IconTestApp, x: f32, y: f32) {
+    w.input_with(mut app, .Move { x, y }, icon_test_draw, icon_test_on)
+    w.input_with(mut app, .Down { x, y }, icon_test_draw, icon_test_on)
+    w.input_with(mut app, .Up { x, y }, icon_test_draw, icon_test_on)
+}
+
+/// True when the encoded frame carries a quad at `id`'s rect filled with `want` (alpha 1).
+priv fn quad_fill_is(win: ui.Window, w: ui.Scene<IconTestMsg>, id: ui.Id, want: ui.Color) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    for q in win.core.fb.quads {
+        let qr = std.simd.f32x4.to_array(q.rect)
+        if near(qr[0u64], r.x) && near(qr[1u64], r.y) && near(qr[2u64], r.w) && near(qr[3u64], r.h) {
+            let f = std.simd.f16x4.to_array(q.fill)
+            let a = want.a
+            return near(f[0u64].to_f32(), want.r * a) && near(f[1u64].to_f32(), want.g * a)
+                && near(f[2u64].to_f32(), want.b * a) && near(f[3u64].to_f32(), a)
+        }
+    }
+    false
+}
+
+test "icon_button lays out four 32x28 styled buttons with canvas glyphs, labels, hover/press fills and click routing" {
+    let app = IconTestApp {}
+    let w = ui.Scene.open<IconTestMsg>(64, 250.0, 48.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+
+    let bar = ui.Id.root().child("bar")
+    let id_cw = bar.child("rotcw")
+    let id_ccw = bar.child("rotccw")
+    let id_h = bar.child("fliph")
+    let id_v = bar.child("flipv")
+    assert button_ok(w, id_cw, "Rotate clockwise")
+    assert button_ok(w, id_ccw, "Rotate counterclockwise")
+    assert button_ok(w, id_h, "Flip horizontally")
+    assert button_ok(w, id_v, "Flip vertically")
+
+    // Four canvas boxes: 1 + 1 + 4 + 4 strokes, one triangle each.
+    let strokes = w.slab.v.decl.strokes
+    let tris = w.slab.v.decl.tris
+    assert w.slab.v.decl.canvases.len() == 4u64
+    assert strokes.len() == 10u64 && tris.len() == 4u64
+    for si in 0..10u64 {
+        let m = std.simd.u32x4.to_array(strokes[si].meta)
+        assert m[2u64] == ui.CAP_ROUND
+        assert near(std.simd.f32x4.to_array(strokes[si].end_w)[2u64], 1.0)
+        let kind: u32 = if si < 2u64 { ui.engine.STROKE_ARC } else { ui.engine.STROKE_LINE }
+        assert m[3u64] == kind
+    }
+    // CW arc: 270 degrees clockwise from -60 deg to 210 deg; CCW is the mirrored sweep.
+    let a0 = std.simd.f32x4.to_array(strokes[0u64].ctrl)
+    let e0 = std.simd.f32x4.to_array(strokes[0u64].end_w)
+    assert near(a0[0u64], 16.0) && near(a0[1u64], 14.0) && near(a0[2u64], -PI / 3.0) && near(a0[3u64], PI * 7.0 / 6.0)
+    assert near(e0[0u64], ROT_RADIUS)
+    let a1 = std.simd.f32x4.to_array(strokes[1u64].ctrl)
+    assert near(a1[0u64], 16.0) && near(a1[1u64], 14.0) && near(a1[2u64], PI * 4.0 / 3.0) && near(a1[3u64], -PI / 6.0)
+    // Flip horizontal: bar (16,4)-(16,24), then outline (19.5,7.5)-(27,14)-(19.5,20.5).
+    let hb = std.simd.f32x4.to_array(strokes[2u64].ctrl)
+    let hbe = std.simd.f32x4.to_array(strokes[2u64].end_w)
+    assert near(hb[0u64], 16.0) && near(hb[1u64], 4.0) && near(hbe[0u64], 16.0) && near(hbe[1u64], 24.0)
+    let h3 = std.simd.f32x4.to_array(strokes[3u64].ctrl)
+    let h3e = std.simd.f32x4.to_array(strokes[3u64].end_w)
+    assert near(h3[0u64], 19.5) && near(h3[1u64], 7.5) && near(h3e[0u64], 27.0) && near(h3e[1u64], 14.0)
+    // Flip vertical: bar (6,14)-(26,14), then outline (9.5,17.5)-(16,25)-(22.5,17.5).
+    let vb = std.simd.f32x4.to_array(strokes[6u64].ctrl)
+    let vbe = std.simd.f32x4.to_array(strokes[6u64].end_w)
+    assert near(vb[0u64], 6.0) && near(vb[1u64], 14.0) && near(vbe[0u64], 26.0) && near(vbe[1u64], 14.0)
+    let v7 = std.simd.f32x4.to_array(strokes[7u64].ctrl)
+    let v7e = std.simd.f32x4.to_array(strokes[7u64].end_w)
+    assert near(v7[0u64], 9.5) && near(v7[1u64], 17.5) && near(v7e[0u64], 16.0) && near(v7e[1u64], 25.0)
+    // Triangles: rotate arrowheads, then the filled left and top flip triangles.
+    let (cw_tip, cw_a, cw_b) = rotary_arrow(false)
+    let (ccw_tip, ccw_a, ccw_b) = rotary_arrow(true)
+    let t0a = std.simd.f32x2.to_array(tris[0u64].tri.a)
+    let t0b = std.simd.f32x2.to_array(tris[0u64].tri.b)
+    let t0c = std.simd.f32x2.to_array(tris[0u64].tri.c)
+    assert near(t0a[0u64], cw_tip.x) && near(t0a[1u64], cw_tip.y)
+    assert near(t0b[0u64], cw_a.x) && near(t0b[1u64], cw_a.y)
+    assert near(t0c[0u64], cw_b.x) && near(t0c[1u64], cw_b.y)
+    let t1a = std.simd.f32x2.to_array(tris[1u64].tri.a)
+    let t1b = std.simd.f32x2.to_array(tris[1u64].tri.b)
+    let t1c = std.simd.f32x2.to_array(tris[1u64].tri.c)
+    assert near(t1a[0u64], ccw_tip.x) && near(t1a[1u64], ccw_tip.y)
+    assert near(t1b[0u64], ccw_a.x) && near(t1b[1u64], ccw_a.y)
+    assert near(t1c[0u64], ccw_b.x) && near(t1c[1u64], ccw_b.y)
+    let t2a = std.simd.f32x2.to_array(tris[2u64].tri.a)
+    let t2b = std.simd.f32x2.to_array(tris[2u64].tri.b)
+    let t2c = std.simd.f32x2.to_array(tris[2u64].tri.c)
+    assert near(t2a[0u64], 5.0) && near(t2a[1u64], 14.0)
+    assert near(t2b[0u64], 12.5) && near(t2b[1u64], 7.5)
+    assert near(t2c[0u64], 12.5) && near(t2c[1u64], 20.5)
+    let t3a = std.simd.f32x2.to_array(tris[3u64].tri.a)
+    let t3b = std.simd.f32x2.to_array(tris[3u64].tri.b)
+    let t3c = std.simd.f32x2.to_array(tris[3u64].tri.c)
+    assert near(t3a[0u64], 16.0) && near(t3a[1u64], 3.0)
+    assert near(t3b[0u64], 9.5) && near(t3b[1u64], 10.5)
+    assert near(t3c[0u64], 22.5) && near(t3c[1u64], 10.5)
+
+    // Style: the container owns the caller's bg / hover_bg / pressed_bg / border / radius.
+    let .Some(cix) = w.slab.shown.find(id_cw) else { assert false; return }
+    let st = w.slab.shown.style[cix]
+    assert st.bg == .Some(ui.Color.from_rgb(0x20242cu32, 1.0))
+    assert st.hover_bg == .Some(ui.Color.from_rgb(0x30363fu32, 1.0))
+    assert st.pressed_bg == .Some(ui.Color.from_rgb(0x454e5au32, 1.0))
+    assert st.border == .Some(ui.Color.from_rgb(0x555b66u32, 1.0))
+    assert st.border_w == 1.0 && st.radius == 6.0
+    assert st.focus_for == id_cw
+    // The glyph canvas is a Spacer and stays out of the state bits; the column takes them.
+    let .Some(gix) = w.slab.shown.find(id_cw.child("glyph")) else { assert false; return }
+
+    // Hover: hovered id + HOVER bit; pressed: PRESS bit; Up dispatches the bound message.
+    let (cx, cy) = btn_center(w, id_cw)
+    w.input_with(mut app, .Move { x: cx, y: cy }, icon_test_draw, icon_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert w.hovered() == id_cw
+    assert (w.slab.shown.state[cix] & ui.engine.HOVER) != 0u8
+    assert (w.slab.shown.state[gix] & ui.engine.HOVER) == 0u8
+    w.input_with(mut app, .Down { x: cx, y: cy }, icon_test_draw, icon_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert w.pressed() == id_cw
+    assert (w.slab.shown.state[cix] & ui.engine.PRESS) != 0u8
+    assert app.clicks == 0u64
+    w.input_with(mut app, .Up { x: cx, y: cy }, icon_test_draw, icon_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert app.clicks == 1u64 && app.last == .Some(IconTestMsg.RotateCw)
+
+    // Clicking each remaining button dispatches its own message.
+    let (x2, y2) = btn_center(w, id_ccw)
+    click_icon(mut w, mut app, x2, y2)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert app.clicks == 2u64 && app.last == .Some(IconTestMsg.RotateCcw)
+    let (x3, y3) = btn_center(w, id_h)
+    click_icon(mut w, mut app, x3, y3)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert app.clicks == 3u64 && app.last == .Some(IconTestMsg.FlipH)
+    let (x4, y4) = btn_center(w, id_v)
+    click_icon(mut w, mut app, x4, y4)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert app.clicks == 4u64 && app.last == .Some(IconTestMsg.FlipV)
+
+    // Programmatic focus + activation (keyboard Enter/Space path) also dispatches.
+    w.input_with(mut app, .Focus { id: id_h }, icon_test_draw, icon_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert w.focused() == id_h
+    let .Some(hix) = w.slab.shown.find(id_h) else { assert false; return }
+    assert (w.slab.shown.state[hix] & ui.engine.FOCUS) != 0u8
+    w.input_with(mut app, .Activate { id: id_h }, icon_test_draw, icon_test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert app.clicks == 5u64 && app.last == .Some(IconTestMsg.FlipH)
+
+    // Encoded frame (headless Window backend): the button's own quad paints bg, hover_bg,
+    // pressed_bg and the keyboard-focused pressed_bg. A bare canvas node would encode no quad.
+    let hw = ui.Scene.open<IconTestMsg>(64, 250.0, 48.0)
+    let hwin = ui.Window.headless(.Dark)
+    hw.prefer(.Instant)
+    let happ = IconTestApp {}
+    let _ = hw.step_with(happ, mut hwin, ui.OutlineText {}, icon_test_draw)
+    let hid = ui.Id.root().child("bar").child("rotcw")
+    assert quad_fill_is(hwin, hw, hid, ui.Color.from_rgb(0x20242cu32, 1.0))
+    let (hx, hy) = btn_center(hw, hid)
+    hw.input_with(mut happ, .Move { x: hx, y: hy }, icon_test_draw, icon_test_on)
+    let _ = hw.step_with(happ, mut hwin, ui.OutlineText {}, icon_test_draw)
+    assert hw.hovered() == hid && quad_fill_is(hwin, hw, hid, ui.Color.from_rgb(0x30363fu32, 1.0))
+    hw.input_with(mut happ, .Down { x: hx, y: hy }, icon_test_draw, icon_test_on)
+    let _ = hw.step_with(happ, mut hwin, ui.OutlineText {}, icon_test_draw)
+    assert quad_fill_is(hwin, hw, hid, ui.Color.from_rgb(0x454e5au32, 1.0))
+    hw.input_with(mut happ, .Up { x: hx, y: hy }, icon_test_draw, icon_test_on)
+    let _ = hw.step_with(happ, mut hwin, ui.OutlineText {}, icon_test_draw)
+    // After a pointer click release the button is still hovered (hover_bg), not stuck in pressed_bg.
+    assert quad_fill_is(hwin, hw, hid, ui.Color.from_rgb(0x30363fu32, 1.0))
+    hw.input_with(mut happ, .Focus { id: hid }, icon_test_draw, icon_test_on)
+    let _ = hw.step_with(happ, mut hwin, ui.OutlineText {}, icon_test_draw)
+    assert hw.focused() == hid && quad_fill_is(hwin, hw, hid, ui.Color.from_rgb(0x454e5au32, 1.0))
+    assert has_focus_ring(hwin, hw, hid)
+}
+
+/// True when the encoded frame carries the 1.5 pt outset focus ring around `id`'s rect.
+priv fn has_focus_ring(win: ui.Window, w: ui.Scene<IconTestMsg>, id: ui.Id) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    for q in win.core.fb.quads {
+        let qr = std.simd.f32x4.to_array(q.rect)
+        let bd = std.simd.f16x4.to_array(q.border)
+        if near(qr[0u64], r.x - 3.5) && near(qr[1u64], r.y - 3.5) && near(qr[2u64], r.w + 7.0) && near(qr[3u64], r.h + 7.0)
+            && near(bd[0u64].to_f32(), 1.5) {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,166 @@
+/// CPU pixel transforms on straight RGBA8 images.
+namespace imgv
+
+@derive(Eq, Show, Copy)
+pub enum Direction { Cw, Ccw }
+
+@derive(Eq, Show, Copy)
+pub enum FlipAxis { Horizontal, Vertical }
+
+/// Rotates straight RGBA8 pixels by 90 degrees (`src` must hold `w * h * 4` bytes). Clockwise
+/// maps source `(x, y)` to destination `(h - 1 - y, x)`; counter-clockwise maps it to
+/// `(y, w - 1 - x)`. Width and height swap.
+pub fn rotate_rgba(w32: u32, h32: u32, src: [u8], dir: Direction) -> image.Image {
+    let w = w32.to_u64()
+    let h = h32.to_u64()
+    let need = w * h * 4u64
+    if w == 0u64 || h == 0u64 || src.len() < need {
+        return image.Image { w: w32, h: h32, pixels: std.Vec.zeroed_u8(0u64) }
+    }
+    let nw = h
+    let nh = w
+    let out: Vec<u8> = std.Vec.zeroed_u8(need)
+    let dst: [u8] = std.Vec.view_of_mut(mut out)
+    let dy: u64 = 0u64
+    while dy < nh {
+        let dx: u64 = 0u64
+        while dx < nw {
+            let sx: u64 = if dir is .Cw { dy } else { w - 1u64 - dy }
+            let sy: u64 = if dir is .Cw { h - 1u64 - dx } else { dx }
+            let so = (sy * w + sx) * 4u64
+            let doff = (dy * nw + dx) * 4u64
+            dst[doff] = src[so]
+            dst[doff + 1u64] = src[so + 1u64]
+            dst[doff + 2u64] = src[so + 2u64]
+            dst[doff + 3u64] = src[so + 3u64]
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: out }
+}
+
+/// Flips straight RGBA8 pixels (`src` must hold `w * h * 4` bytes). `Horizontal` mirrors
+/// left-to-right: destination `(x, y)` <- source `(w - 1 - x, y)`. `Vertical` mirrors
+/// top-to-bottom: destination `(x, y)` <- source `(x, h - 1 - y)`. Dimensions are unchanged.
+pub fn flip_rgba(w32: u32, h32: u32, src: [u8], axis: FlipAxis) -> image.Image {
+    let w = w32.to_u64()
+    let h = h32.to_u64()
+    let need = w * h * 4u64
+    if w == 0u64 || h == 0u64 || src.len() < need {
+        return image.Image { w: w32, h: h32, pixels: std.Vec.zeroed_u8(0u64) }
+    }
+    let out: Vec<u8> = std.Vec.zeroed_u8(need)
+    let dst: [u8] = std.Vec.view_of_mut(mut out)
+    let dy: u64 = 0u64
+    while dy < h {
+        let dx: u64 = 0u64
+        while dx < w {
+            let sx: u64 = if axis is .Horizontal { w - 1u64 - dx } else { dx }
+            let sy: u64 = if axis is .Horizontal { dy } else { h - 1u64 - dy }
+            let so = (sy * w + sx) * 4u64
+            let doff = (dy * w + dx) * 4u64
+            dst[doff] = src[so]
+            dst[doff + 1u64] = src[so + 1u64]
+            dst[doff + 2u64] = src[so + 2u64]
+            dst[doff + 3u64] = src[so + 3u64]
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    image.Image { w: w32, h: h32, pixels: out }
+}
+
+/// Dihedral orientation of an image: `T = R^rot * H^flip`, i.e. mirror horizontally first when
+/// `flip` is set, then rotate clockwise by `rot` quarter turns. `rot` is reduced modulo 4.
+@derive(Eq, Show, Copy)
+pub struct Orient {
+    rot: u8 = 0u8
+    flip: bool = false
+}
+
+/// No mirror and no rotation.
+pub fn Orient.identity() -> Orient { Orient {} }
+
+/// True when `o` is the identity transform.
+pub fn Orient.is_identity(o: Orient) -> bool { o.rot % 4u8 == 0u8 && !o.flip }
+
+/// Left-composes a clockwise quarter turn: `R * o`.
+pub fn Orient.rot_cw(o: Orient) -> Orient {
+    Orient { rot: (o.rot + 1u8) % 4u8, flip: o.flip }
+}
+
+/// Left-composes a counter-clockwise quarter turn: `R^-1 * o`.
+pub fn Orient.rot_ccw(o: Orient) -> Orient {
+    Orient { rot: (o.rot + 3u8) % 4u8, flip: o.flip }
+}
+
+/// Left-composes a horizontal mirror: `H * o`.
+pub fn Orient.flip_h(o: Orient) -> Orient {
+    Orient { rot: (4u8 - o.rot % 4u8) % 4u8, flip: !o.flip }
+}
+
+/// Left-composes a vertical mirror: `V * o = R^2 * H * o`.
+pub fn Orient.flip_v(o: Orient) -> Orient {
+    Orient { rot: (6u8 - o.rot % 4u8) % 4u8, flip: !o.flip }
+}
+
+/// Output dimensions of `o` applied to a `w` x `h` image: swapped for odd quarter turns.
+pub fn Orient.dims(o: Orient, w: u32, h: u32) -> (u32, u32) {
+    if o.rot % 2u8 == 1u8 { (h, w) } else { (w, h) }
+}
+
+/// Applies `o` to straight RGBA8 pixels (`src` must hold `w * h * 4` bytes) in a single pass
+/// with one output allocation. Destination `(dx, dy)` reads source `(sx, sy)` where, for a
+/// `w` x `h` source and `r = o.rot % 4`:
+///
+/// - `flip = false`: `r=0` `(dx, dy)`, `r=1` `(dy, h-1-dx)`, `r=2` `(w-1-dx, h-1-dy)`,
+///   `r=3` `(w-1-dy, dx)`.
+/// - `flip = true` (mirror first): `r=0` `(w-1-dx, dy)`, `r=1` `(w-1-dy, h-1-dx)`,
+///   `r=2` `(dx, h-1-dy)`, `r=3` `(dy, dx)`.
+///
+/// Width and height swap for odd `r`. Zero dimensions or an undersized `src` yield empty pixels.
+pub fn transform_rgba(w32: u32, h32: u32, src: [u8], o: Orient) -> image.Image {
+    let w = w32.to_u64()
+    let h = h32.to_u64()
+    let need = w * h * 4u64
+    if w == 0u64 || h == 0u64 || src.len() < need {
+        return image.Image { w: w32, h: h32, pixels: std.Vec.zeroed_u8(0u64) }
+    }
+    let r = o.rot % 4u8
+    let nw = if r % 2u8 == 1u8 { h } else { w }
+    let nh = if r % 2u8 == 1u8 { w } else { h }
+    let out: Vec<u8> = std.Vec.zeroed_u8(need)
+    let dst: [u8] = std.Vec.view_of_mut(mut out)
+    let dy: u64 = 0u64
+    while dy < nh {
+        let dx: u64 = 0u64
+        while dx < nw {
+            let sx: u64 = if !o.flip {
+                if r == 0u8 { dx }
+                else if r == 1u8 { dy }
+                else if r == 2u8 { w - 1u64 - dx }
+                else { w - 1u64 - dy }
+            } else {
+                if r == 0u8 { w - 1u64 - dx }
+                else if r == 1u8 { w - 1u64 - dy }
+                else if r == 2u8 { dx }
+                else { dy }
+            }
+            // The source row is the same for both mirror cases.
+            let sy: u64 = if r == 0u8 { dy }
+                else if r == 1u8 { h - 1u64 - dx }
+                else if r == 2u8 { h - 1u64 - dy }
+                else { dx }
+            let so = (sy * w + sx) * 4u64
+            let doff = (dy * nw + dx) * 4u64
+            dst[doff] = src[so]
+            dst[doff + 1u64] = src[so + 1u64]
+            dst[doff + 2u64] = src[so + 2u64]
+            dst[doff + 3u64] = src[so + 3u64]
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    image.Image { w: nw.to_u32(), h: nh.to_u32(), pixels: out }
+}

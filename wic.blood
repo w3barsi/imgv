@@ -1,0 +1,88 @@
+/// WIC (Windows Imaging Component) fallback decoder: AVIF, HEIC/HEIF, ICO/CUR and any other
+/// container a WIC codec is installed for. The C shim lives in `win/wic.c`.
+namespace imgv
+
+pub const WIC_MAX_PIXELS: u64 = 67_108_864u64
+
+/// Low-level C ABI of `win/wic.c`. `shareable`: every call creates and releases its own WIC
+/// objects (no shared mutable state), so the refine worker thread may decode through it too.
+pub shareable extern service Wic {
+    /// Size probe: 1 with `out_w`/`out_h` filled for a decodable image; 2 decode error, 3
+    /// unsupported/no codec, 4 too large, 5 out of memory.
+    fn info(data: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "imgv_wic_info"
+
+    /// Decodes `data` into `rgba` (straight RGBA8). Returns 0 on success, 1 when `rgba` is too
+    /// small (`out_w`/`out_h` are filled in), 2 decode error, 3 unsupported/no codec,
+    /// 4 too large, 5 out of memory.
+    fn decode(data: [u8], mut rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "imgv_wic_decode"
+
+    /// Size probe for [[decode_cmyk]]: returns 1 with the output dimensions for a CMYK JPEG.
+    fn cmyk_info(data: [u8], target_w: u32, target_h: u32, mut out_w: u32, mut out_h: u32) -> i32 = "imgv_wic_cmyk_info"
+
+    /// Color-managed CMYK JPEG decode into straight RGBA8 through the embedded ICC profile (see
+    /// [[wic_decode_cmyk]]). `target_w`/`target_h` request a scaled decode; same return codes as
+    /// [[decode]].
+    fn decode_cmyk(data: [u8], target_w: u32, target_h: u32, mut rgba: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "imgv_wic_decode_cmyk"
+}
+
+@derive(Eq, Show, Copy)
+pub enum WicError { Unsupported, Malformed, TooLarge, OutOfMemory }
+
+/// Decodes any image a WIC codec on this machine understands (AVIF, HEIC, ICO, ...).
+pub fn wic_decode(data: [u8]) -> Result<image.Image, WicError> needs { Wic } {
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let r0 = Wic.info(data, mut w, mut h)
+    if r0 != 1i32 { return .Err(wic_error(r0)) }
+    let uw = w.to_u64()
+    let vh = h.to_u64()
+    if uw == 0u64 || vh == 0u64 { return .Err(.Malformed) }
+    if uw > WIC_MAX_PIXELS / vh { return .Err(.TooLarge) }
+    let need = uw * vh * 4u64
+    let px: Vec<u8> = std.Vec.zeroed_u8(need)
+    let out: [u8] = std.Vec.view_of_mut(mut px)
+    let w2: u32 = w
+    let h2: u32 = h
+    let r1 = Wic.decode(data, mut out, mut w2, mut h2)
+    if r1 == 0i32 {
+        if w2 != w || h2 != h { return .Err(.Malformed) }
+        .Ok(image.Image { w: w2, h: h2, pixels: px })
+    } else {
+        .Err(wic_error(r1))
+    }
+}
+
+/// Decodes a 4-component (CMYK/YCCK) JPEG with color management: WIC supplies the ink samples at
+/// `target_w` x `target_h` (0, 0 = full resolution; otherwise the closest DCT scale covering that
+/// size, e.g. 1/8, 1/4, 1/2) and the embedded press ICC profile is applied to reach sRGB, matching
+/// Windows Photos. Returns `Err(.Unsupported)` when WIC does not expose the frame as CMYK (the
+/// caller then falls back to the native `image` decoder).
+pub fn wic_decode_cmyk(data: [u8], target_w: u32, target_h: u32) -> Result<image.Image, WicError> needs { Wic } {
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let r0 = Wic.cmyk_info(data, target_w, target_h, mut w, mut h)
+    if r0 != 1i32 { return .Err(wic_error(r0)) }
+    let uw = w.to_u64()
+    let vh = h.to_u64()
+    if uw == 0u64 || vh == 0u64 { return .Err(.Malformed) }
+    if uw > WIC_MAX_PIXELS / vh { return .Err(.TooLarge) }
+    let need = uw * vh * 4u64
+    let px: Vec<u8> = std.Vec.zeroed_u8(need)
+    let out: [u8] = std.Vec.view_of_mut(mut px)
+    let w2: u32 = w
+    let h2: u32 = h
+    let r1 = Wic.decode_cmyk(data, target_w, target_h, mut out, mut w2, mut h2)
+    if r1 == 0i32 {
+        if w2 != w || h2 != h { return .Err(.Malformed) }
+        .Ok(image.Image { w: w2, h: h2, pixels: px })
+    } else {
+        .Err(wic_error(r1))
+    }
+}
+
+priv fn wic_error(code: i32) -> WicError {
+    if code == 3i32 { .Unsupported }
+    else if code == 4i32 { .TooLarge }
+    else if code == 5i32 { .OutOfMemory }
+    else { .Malformed }
+}

@@ -1,0 +1,581 @@
+namespace imgv_tests
+
+fn solid_img(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> image.Image {
+    let n = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = std.Vec.zeroed_u8(n * 4u64)
+    let dst: [u8] = std.Vec.view_of_mut(mut px)
+    for i in 0..n {
+        dst[i * 4u64] = r
+        dst[i * 4u64 + 1u64] = g
+        dst[i * 4u64 + 2u64] = b
+        dst[i * 4u64 + 3u64] = a
+    }
+    image.Image { w, h, pixels: px }
+}
+
+fn img_pixel(img: image.Image, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = (y * img.w.to_u64() + x) * 4u64
+    (
+        std.Vec.byte(img.pixels, o),
+        std.Vec.byte(img.pixels, o + 1u64),
+        std.Vec.byte(img.pixels, o + 2u64),
+        std.Vec.byte(img.pixels, o + 3u64),
+    )
+}
+
+test "decode png roundtrip" {
+    provide { imgv.Wic } {
+        let src = solid_img(9u32, 5u32, 200u8, 100u8, 50u8, 255u8)
+        let png = imgv.encode_png(src)?
+        assert png.len() > 8u64
+        let img = imgv.decode_image(png, .Png)?
+        assert img.w == 9u32 && img.h == 5u32
+        let (r, g, b, a) = img_pixel(img, 8u64, 4u64)
+        assert r == 200u8 && g == 100u8 && b == 50u8 && a == 255u8
+    }
+}
+
+test "decode tga roundtrip and extension fallback" {
+    provide { imgv.Wic } {
+        let src = solid_img(6u32, 4u32, 10u8, 20u8, 30u8, 255u8)
+        let tga = try { image.tga_encode(src, image.TgaEncodeOptions {})? }
+        assert tga is .Ok(_)
+        let bytes = match tga { .Ok(b) => b, .Err(_) => return }
+        // Format.detect with a .tga path uses the extension (no magic in a TGA).
+        assert imgv.Format.detect("x.tga", bytes) == .Tga
+        let img = imgv.decode_image(bytes, .Tga)?
+        assert img.w == 6u32 && img.h == 4u32
+        let (r, g, b, _a) = img_pixel(img, 3u64, 2u64)
+        assert r == 10u8 && g == 20u8 && b == 30u8
+    }
+}
+
+test "decode svg renders shapes to rgba8" {
+    provide { imgv.Wic } {
+        let doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"12\"><rect width=\"16\" height=\"12\" fill=\"#ff0000\"/></svg>"
+        let img = imgv.decode_image(doc, .Svg)?
+        assert img.w == 16u32 && img.h == 12u32
+        let (r, g, b, a) = img_pixel(img, 8u64, 6u64)
+        assert r > 240u8 && g < 10u8 && b < 10u8 && a == 255u8
+    }
+}
+
+test "decode reports unsupported and malformed input" {
+    provide { imgv.Wic } {
+        let empty: Vec<u8> = []
+        let r1 = imgv.decode_image(empty, .Png)
+        assert r1 is .Err(.Malformed) || r1 is .Err(.Unsupported)
+        let garbage = b"not an image at all, just some bytes"
+        let r2 = imgv.decode_image(garbage, .Png)
+        assert r2 is .Err(.Malformed)
+        let r3 = imgv.decode_image(garbage, .Unknown)
+        assert r3 is .Err(.Malformed) || r3 is .Err(.NoCodec)
+    }
+}
+
+test "load_file opens ICO, AVIF and HEIC samples" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let ico = imgv.load_file("testdata/sample.ico")?
+        assert ico.format == .Ico
+        assert ico.color == .Rgba
+        assert ico.image.w > 0u32 && ico.image.h > 0u32
+        assert ico.image.pixels.len() == ico.image.w.to_u64() * ico.image.h.to_u64() * 4u64
+        assert ico.file_bytes > 0u64
+
+        let avif = imgv.load_file("testdata/fox.profile0.8bpc.yuv420.avif")?
+        assert avif.format == .Avif
+        assert avif.color == .Rgb
+        assert avif.image.w > 0u32 && avif.image.h > 0u32
+
+        let heic = imgv.load_file("testdata/sample.heic")?
+        assert heic.format == .Heic
+        assert heic.color == .Rgb
+        assert heic.image.w > 0u32 && heic.image.h > 0u32
+    }
+}
+
+test "load_file reports missing file as Io" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let r = imgv.load_file("testdata/definitely_missing_file_xyz.png")
+        assert r is .Err(.Io)
+    }
+}
+
+test "load_bytes sniffs PNG and ignores filename" {
+    provide { imgv.Wic } {
+        let src = solid_img(3u32, 2u32, 1u8, 2u8, 3u8, 255u8)
+        let png = imgv.encode_png(src)?
+        let loaded = imgv.load_bytes(png)?
+        assert loaded.format == .Png
+        assert loaded.color == .Rgb
+        assert loaded.image.w == 3u32 && loaded.image.h == 2u32
+        assert loaded.path == ""
+    }
+}
+
+test "every native encoder output sniffs and decodes" {
+    provide { imgv.Wic } {
+        let src = solid_img(10u32, 6u32, 90u8, 140u8, 210u8, 255u8)
+        let exts = ["png", "jpg", "webp", "bmp", "qoi", "ppm", "tga", "tiff"]
+        for ext in exts {
+            let name = "roundtrip.${ext}"
+            let bytes = imgv.encode_for_path(name, src)?
+            let fmt = imgv.Format.sniff(bytes)
+            assert fmt != .Unknown
+            let img = imgv.decode_image(bytes, fmt)?
+            assert img.w == 10u32 && img.h == 6u32
+            assert img.pixels.len() == 10u64 * 6u64 * 4u64
+            // Lossless formats preserve the exact color.
+            if ext == "png" || ext == "bmp" || ext == "qoi" || ext == "ppm" || ext == "tga" || ext == "tiff" {
+                let (r, g, b, a) = img_pixel(img, 4u64, 3u64)
+                assert r == 90u8 && g == 140u8 && b == 210u8 && a == 255u8
+            }
+        }
+        // GIF has a separate encoder; the generic decoder reads it back.
+        let gif = try { image.gif_encode(src)? }
+        assert gif is .Ok(_)
+        let gif_bytes = match gif { .Ok(b) => b, .Err(_) => return }
+        assert imgv.Format.sniff(gif_bytes) == .Gif
+        let gi = imgv.decode_image(gif_bytes, .Gif)?
+        assert gi.w == 10u32 && gi.h == 6u32
+    }
+}
+
+test "save_file writes png and jpeg that load back" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let src = solid_img(12u32, 8u32, 180u8, 60u8, 40u8, 255u8)
+        let p = "testdata/tmp_loader_save.png"
+        let saved = imgv.save_file(p, src)?
+        assert saved.bytes > 8u64
+        assert saved.color == .Rgb
+        let back = imgv.load_file(p)?
+        assert back.format == .Png
+        assert back.image.w == 12u32 && back.image.h == 8u32
+        let (r, g, b, a) = img_pixel(back.image, 5u64, 3u64)
+        assert r == 180u8 && g == 60u8 && b == 40u8 && a == 255u8
+        std.sys.Fs.remove(p)?
+
+        let j = "testdata/tmp_loader_save.jpg"
+        let saved_j = imgv.save_file(j, src)?
+        assert saved_j.bytes > 100u64
+        assert saved_j.color == .Rgb
+        let jb = imgv.load_file(j)?
+        assert jb.format == .Jpeg
+        assert jb.image.w == 12u32 && jb.image.h == 8u32
+        let (jr, _jg, _jb, _ja) = img_pixel(jb.image, 5u64, 3u64)
+        assert jr > 150u8
+        std.sys.Fs.remove(j)?
+
+        // Unknown extension encodes PNG.
+        let wb = imgv.encode_for_path("noext", src)?
+        assert imgv.Format.sniff(wb) == .Png
+        // Formats that cannot be encoded are rejected.
+        let bad = imgv.encode_for_path("x.svg", src)
+        assert bad is .Err(.Unsupported)
+    }
+}
+
+test "save_file_overwrite replaces existing png" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let p = "testdata/tmp_overwrite.png"
+        let first = solid_img(6u32, 4u32, 20u8, 40u8, 200u8, 255u8)
+        let s1 = imgv.save_file(p, first)?
+        assert s1.bytes > 8u64
+        assert s1.color == .Rgb
+        let before = imgv.load_file(p)?
+        assert before.image.w == 6u32 && before.image.h == 4u32
+        let (br, bg, bb, ba) = img_pixel(before.image, 2u64, 1u64)
+        assert br == 20u8 && bg == 40u8 && bb == 200u8 && ba == 255u8
+
+        let repl = solid_img(8u32, 5u32, 210u8, 150u8, 30u8, 255u8)
+        let expected = imgv.encode_for_path(p, solid_img(8u32, 5u32, 210u8, 150u8, 30u8, 255u8))?
+        let s2 = imgv.save_file_overwrite(p, repl)?
+        assert s2.bytes == expected.len()
+        assert s2.bytes != s1.bytes
+        assert s2.color == .Rgb
+
+        let after = imgv.load_file(p)?
+        assert after.format == .Png
+        assert after.image.w == 8u32 && after.image.h == 5u32
+        assert after.image.pixels.len() == 8u64 * 5u64 * 4u64
+        assert after.file_bytes == s2.bytes
+        let (ar, ag, ab, aa) = img_pixel(after.image, 7u64, 4u64)
+        assert ar == 210u8 && ag == 150u8 && ab == 30u8 && aa == 255u8
+        let (ar0, ag0, ab0, _) = img_pixel(after.image, 0u64, 0u64)
+        assert ar0 == 210u8 && ag0 == 150u8 && ab0 == 30u8
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "save_file_overwrite replaces existing jpeg with new color" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let p = "testdata/tmp_overwrite.jpg"
+        let red = solid_img(10u32, 6u32, 230u8, 30u8, 30u8, 255u8)
+        let s1 = imgv.save_file(p, red)?
+        assert s1.bytes > 100u64
+        assert s1.color == .Rgb
+        let before = imgv.load_file(p)?
+        assert before.format == .Jpeg
+        let (r0, g0, b0, _) = img_pixel(before.image, 5u64, 3u64)
+        assert r0 > 180u8 && g0 < 90u8 && b0 < 90u8
+
+        let blue = solid_img(14u32, 9u32, 25u8, 35u8, 235u8, 255u8)
+        let s2 = imgv.save_file_overwrite(p, blue)?
+        assert s2.bytes > 100u64
+        assert s2.color == .Rgb
+
+        let after = imgv.load_file(p)?
+        assert after.format == .Jpeg
+        assert after.image.w == 14u32 && after.image.h == 9u32
+        assert after.file_bytes == s2.bytes
+        let (r1, g1, b1, _) = img_pixel(after.image, 7u64, 4u64)
+        assert b1 > 180u8 && r1 < 90u8 && g1 < 90u8
+        assert b1 > r1 + 100u8
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "save_file_overwrite reports Failed for missing directory" {
+    provide { std.sys.SystemFs } {
+        let src = solid_img(4u32, 4u32, 10u8, 20u8, 30u8, 255u8)
+        let r = imgv.save_file_overwrite("testdata/no_such_dir_xyz/out.png", src)
+        assert r is .Err(.Failed)
+    }
+}
+
+test "jpeg_scaled_dims uses ceil eighths and rejects invalid input" {
+    let (w1, h1) = imgv.jpeg_scaled_dims(13800u32, 2700u32, 1u32)
+    assert w1 == 1725u32 && h1 == 338u32
+    let (w2, h2) = imgv.jpeg_scaled_dims(13800u32, 2700u32, 2u32)
+    assert w2 == 3450u32 && h2 == 675u32
+    let (w4, h4) = imgv.jpeg_scaled_dims(13800u32, 2700u32, 4u32)
+    assert w4 == 6900u32 && h4 == 1350u32
+    let (w8, h8) = imgv.jpeg_scaled_dims(13800u32, 2700u32, 8u32)
+    assert w8 == 13800u32 && h8 == 2700u32
+
+    let (a4, b4) = imgv.jpeg_scaled_dims(40u32, 24u32, 4u32)
+    assert a4 == 20u32 && b4 == 12u32
+    let (a1, b1) = imgv.jpeg_scaled_dims(40u32, 24u32, 1u32)
+    assert a1 == 5u32 && b1 == 3u32
+
+    // Rounding is ceiling: odd dimensions round up.
+    let (c2, d2) = imgv.jpeg_scaled_dims(41u32, 25u32, 2u32)
+    assert c2 == 11u32 && d2 == 7u32
+
+    // Zero dimensions and invalid scales yield (0, 0).
+    let (z1, z2) = imgv.jpeg_scaled_dims(0u32, 2700u32, 4u32)
+    assert z1 == 0u32 && z2 == 0u32
+    let (z3, z4) = imgv.jpeg_scaled_dims(40u32, 0u32, 4u32)
+    assert z3 == 0u32 && z4 == 0u32
+    for bad in [0u32, 3u32, 5u32, 6u32, 7u32, 9u32, 16u32] {
+        let (bw, bh) = imgv.jpeg_scaled_dims(40u32, 24u32, bad)
+        assert bw == 0u32 && bh == 0u32
+    }
+
+    // u64 intermediates: the largest u32 dimensions do not overflow.
+    let (m8w, m8h) = imgv.jpeg_scaled_dims(std.u32.MAX, std.u32.MAX, 8u32)
+    assert m8w == std.u32.MAX && m8h == std.u32.MAX
+    let (m1w, m1h) = imgv.jpeg_scaled_dims(std.u32.MAX, 1u32, 1u32)
+    assert m1w == 536_870_912u32 && m1h == 1u32
+}
+
+test "scaled jpeg decode dims and buffer match formula" {
+    let src = solid_img(40u32, 24u32, 110u8, 160u8, 70u8, 255u8)
+    let bytes = imgv.encode_for_path("x.jpg", src)?
+    for scale in [1u32, 2u32, 4u32, 8u32] {
+        let img = image.jpeg_decode_with(bytes, image.Caps.default(), image.JpegOptions { scale, conversion: .Pillow })?
+        let (ew, eh) = imgv.jpeg_scaled_dims(40u32, 24u32, scale)
+        assert img.w == ew && img.h == eh
+        assert img.pixels.len() == img.w.to_u64() * img.h.to_u64() * 4u64
+    }
+    let full = image.jpeg_decode_with(bytes, image.Caps.default(), image.JpegOptions { scale: 8u32, conversion: .Pillow })?
+    assert full.w == 40u32 && full.h == 24u32
+    let half = image.jpeg_decode_with(bytes, image.Caps.default(), image.JpegOptions { scale: 4u32, conversion: .Pillow })?
+    assert half.w == 20u32 && half.h == 12u32
+}
+
+test "set_lod_scale picks the smallest covering scale" {
+    assert imgv.set_lod_scale(13800u32, 2700u32, 1080u32, 211u32) == 1u32
+    assert imgv.set_lod_scale(13800u32, 2700u32, 2560u32, 501u32) == 2u32
+    assert imgv.set_lod_scale(13800u32, 2700u32, 7000u32, 1400u32) == 8u32
+    assert imgv.set_lod_scale(13800u32, 2700u32, 1u32, 1u32) == 1u32
+    assert imgv.set_lod_scale(13800u32, 2700u32, 1725u32, 338u32) == 1u32
+    assert imgv.set_lod_scale(13800u32, 2700u32, 1726u32, 338u32) == 2u32
+    // One axis exceeding the scale is enough to move up: 338 + 1 = 339 > 338.
+    assert imgv.set_lod_scale(13800u32, 2700u32, 1725u32, 339u32) == 2u32
+    assert imgv.set_lod_scale(13800u32, 2700u32, 3451u32, 675u32) == 4u32
+    assert imgv.set_lod_scale(13800u32, 2700u32, 6901u32, 1350u32) == 8u32
+    assert imgv.set_lod_scale(13800u32, 2700u32, 13800u32, 2700u32) == 8u32
+    assert imgv.set_lod_scale(13800u32, 2700u32, 13801u32, 2700u32) == 8u32
+    // Zero source dimensions are invalid: never downscale.
+    assert imgv.set_lod_scale(0u32, 2700u32, 1u32, 1u32) == 8u32
+    assert imgv.set_lod_scale(13800u32, 0u32, 1u32, 1u32) == 8u32
+}
+
+test "load_file_for_view decodes big jpeg at fit lod" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let small = imgv.load_file_for_view("testdata/big.jpg", 1080.0f32, 676.0f32, 1.0f32)?
+        assert small.format == .Jpeg
+        assert small.lod
+        assert small.full_w == 13800u32 && small.full_h == 2700u32
+        assert small.image.w == 1725u32 && small.image.h == 338u32
+        assert small.image.pixels.len() == 1725u64 * 338u64 * 4u64
+        assert small.file_bytes > 0u64
+        assert small.dpi.x == 300.0 && small.dpi.y == 300.0
+        assert small.color == .Cmyk
+
+        let mid = imgv.load_file_for_view("testdata/big.jpg", 2560.0f32, 1396.0f32, 1.0f32)?
+        assert mid.format == .Jpeg
+        assert mid.lod
+        assert mid.full_w == 13800u32 && mid.full_h == 2700u32
+        assert mid.image.w == 3450u32 && mid.image.h == 675u32
+        assert mid.image.pixels.len() == 3450u64 * 675u64 * 4u64
+
+        // A 2x DPI scale doubles the physical target: 1080 pt -> 2160 px needs the half scale.
+        let hidpi = imgv.load_file_for_view("testdata/big.jpg", 1080.0f32, 676.0f32, 2.0f32)?
+        assert hidpi.lod && hidpi.full_w == 13800u32 && hidpi.full_h == 2700u32
+        assert hidpi.image.w == 3450u32 && hidpi.image.h == 675u32
+    }
+}
+
+test "load_file_for_view and load_full_from_file keep small jpeg full resolution" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let p = "testdata/tmp_small.jpg"
+        let src = solid_img(120u32, 80u32, 200u8, 90u8, 40u8, 255u8)
+        let saved = imgv.save_file(p, src)?
+        assert saved.bytes > 100u64
+
+        let lv = imgv.load_file_for_view(p, 1080.0f32, 676.0f32, 1.0f32)?
+        assert lv.format == .Jpeg
+        assert !lv.lod
+        assert lv.full_w == 120u32 && lv.full_h == 80u32
+        assert lv.image.w == 120u32 && lv.image.h == 80u32
+        assert lv.image.pixels.len() == 120u64 * 80u64 * 4u64
+        assert lv.file_bytes == saved.bytes
+        assert lv.dpi.x == 96.0 && lv.dpi.y == 96.0
+        assert lv.color == .Rgb
+
+        let full = imgv.load_full_from_file(p)?
+        assert full.w == 120u32 && full.h == 80u32
+        assert full.pixels.len() == 120u64 * 80u64 * 4u64
+        let (r, _g, _b, a) = img_pixel(full, 60u64, 40u64)
+        assert r > 150u8 && a == 255u8
+
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "load_file_for_view opens ico and load_full_from_file maps errors" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let lv = imgv.load_file_for_view("testdata/sample.ico", 1080.0f32, 676.0f32, 1.0f32)?
+        assert lv.format == .Ico
+        assert !lv.lod
+        assert lv.image.w > 0u32 && lv.image.h > 0u32
+        assert lv.full_w == lv.image.w && lv.full_h == lv.image.h
+        assert lv.image.pixels.len() == lv.image.w.to_u64() * lv.image.h.to_u64() * 4u64
+
+        let full = imgv.load_full_from_file("testdata/sample.ico")?
+        assert full.w == lv.image.w && full.h == lv.image.h
+        assert full.pixels.len() == lv.image.pixels.len()
+
+        let missing = imgv.load_full_from_file("testdata/no_such_file_xyz.png")
+        assert missing is .Err(.Io)
+    }
+}
+
+test "load_file and load_bytes fill full dims with lod false" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let p = "testdata/tmp_loader_full.jpg"
+        let src = solid_img(30u32, 18u32, 20u8, 60u8, 220u8, 255u8)
+        let _n = imgv.save_file(p, src)?
+        let lf = imgv.load_file(p)?
+        assert lf.full_w == 30u32 && lf.full_h == 18u32
+        assert !lf.lod
+        assert lf.image.w == 30u32 && lf.image.h == 18u32
+        assert lf.color == .Rgb
+        std.sys.Fs.remove(p)?
+
+        let png = imgv.encode_png(solid_img(7u32, 5u32, 1u8, 2u8, 3u8, 255u8))?
+        let lb = imgv.load_bytes(png)?
+        assert lb.full_w == 7u32 && lb.full_h == 5u32
+        assert !lb.lod
+        assert lb.dpi.x == 96.0 && lb.dpi.y == 96.0
+        assert lb.color == .Rgb
+    }
+}
+
+test "load_file reads JPEG EXIF resolution" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let copy = imgv.load_file("testdata/1 copy.jpg")?
+        assert copy.format == .Jpeg
+        assert copy.full_w == 2400u32 && copy.full_h == 5044u32
+        assert copy.dpi.x == 1200.0 && copy.dpi.y == 1200.0
+        assert copy.color == .Rgb
+    }
+}
+
+fn close_u8(a: u8, b: u8, tol: u8) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d <= tol
+}
+
+test "jpeg_is_cmyk reads the frame header component count" {
+    provide { std.sys.SystemFs } {
+        let big = std.sys.Fs.read("testdata/big.jpg")?
+        assert imgv.jpeg_is_cmyk(std.Vec.view_of(big))
+        let fixture = std.sys.Fs.read("testdata/cmyk_swop.jpg")?
+        assert imgv.jpeg_is_cmyk(std.Vec.view_of(fixture))
+        // 3-component YCbCr JPEG and a non-JPEG never match.
+        let rgb = std.sys.Fs.read("testdata/1 copy.jpg")?
+        assert !imgv.jpeg_is_cmyk(std.Vec.view_of(rgb))
+        let avif = std.sys.Fs.read("testdata/fox.profile0.8bpc.yuv420.avif")?
+        assert !imgv.jpeg_is_cmyk(std.Vec.view_of(avif))
+        // Empty, truncated and garbage inputs never trap.
+        let empty: [u8] = []
+        assert !imgv.jpeg_is_cmyk(empty)
+        assert !imgv.jpeg_is_cmyk(b"\xff\xd8")
+        assert !imgv.jpeg_is_cmyk(b"\xff\xd8\xff\xc0\x00\x11\x08\x00\x10\x00\x10\x04")
+        assert !imgv.jpeg_is_cmyk(b"not a jpeg at all")
+        // Minimal frame headers: SOF0 with 4 components (CMYK) vs 3 (YCbCr).
+        let sof4 = b"\xff\xd8\xff\xc0\x00\x11\x08\x00\x10\x00\x10\x04\x01\x11\x00\x02\x11\x01\x03\x11\x01\x04\x11\x01\xff\xda"
+        let sof3 = b"\xff\xd8\xff\xc0\x00\x11\x08\x00\x10\x00\x10\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01\xff\xda"
+        assert imgv.jpeg_is_cmyk(sof4)
+        assert !imgv.jpeg_is_cmyk(sof3)
+        // Progressive SOF2 with 4 components, after an APP0 segment and a fill byte.
+        let sof2 = b"\xff\xd8\xff\xff\xe0\x00\x04ab\xff\xc2\x00\x11\x08\x00\x10\x00\x10\x04\x01\x11\x00\x02\x11\x01\x03\x11\x01\x04\x11\x01\xff\xda"
+        assert imgv.jpeg_is_cmyk(sof2)
+        // A frame header that runs past the end of the data is rejected.
+        let trunc = b"\xff\xd8\xff\xc0\x00\x30\x08\x00\x10\x00\x10"
+        assert !imgv.jpeg_is_cmyk(trunc)
+    }
+}
+
+test "CMYK JPEG decodes with embedded-profile color management" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        // 400x280 CMYK JPEG carrying the U.S. Web Coated (SWOP) v2 profile: WIC ink samples are
+        // converted through the profile to sRGB, matching Windows Photos. (The naive CMYK multiply
+        // in pkg/image would give (7,78,253) at the blue swatch instead of (8,90,168).)
+        let loaded = imgv.load_file("testdata/cmyk_swop.jpg")?
+        assert loaded.format == .Jpeg
+        assert loaded.color == .Cmyk
+        assert loaded.image.w == 400u32 && loaded.image.h == 280u32
+        assert loaded.dpi.x == 300.0 && loaded.dpi.y == 300.0
+        let (r1, g1, b1, a1) = img_pixel(loaded.image, 220u64, 70u64)
+        assert a1 == 255u8
+        assert close_u8(r1, 8u8, 3u8) && close_u8(g1, 91u8, 3u8) && close_u8(b1, 169u8, 3u8)
+        let (r2, g2, b2, a2) = img_pixel(loaded.image, 60u64, 100u64)
+        assert a2 == 255u8 && close_u8(r2, 236u8, 3u8) && close_u8(g2, 235u8, 3u8) && close_u8(b2, 236u8, 3u8)
+        let (r3, g3, b3, a3) = img_pixel(loaded.image, 300u64, 200u64)
+        assert a3 == 255u8 && close_u8(r3, 32u8, 3u8) && close_u8(g3, 34u8, 3u8) && close_u8(b3, 18u8, 4u8)
+        // A saturated swatch where the ICC transform (198,25,127) separates from WIC's generic
+        // CMYK fallback (192,46,117) as well as from the naive multiply (203,1,224).
+        let (r5, g5, b5, a5) = img_pixel(loaded.image, 9u64, 0u64)
+        assert a5 == 255u8 && close_u8(r5, 198u8, 4u8) && close_u8(g5, 25u8, 4u8) && close_u8(b5, 127u8, 4u8)
+
+        // Bytes without a filename (clipboard paste / sniffed content) take the same route.
+        let raw = std.sys.Fs.read("testdata/cmyk_swop.jpg")?
+        let via_bytes = imgv.load_bytes(std.Vec.view_of(raw))?
+        assert via_bytes.format == .Jpeg && via_bytes.image.w == 400u32 && via_bytes.image.h == 280u32
+        let (r4, g4, b4, a4) = img_pixel(via_bytes.image, 220u64, 70u64)
+        assert a4 == 255u8 && close_u8(r4, 8u8, 3u8) && close_u8(g4, 91u8, 3u8) && close_u8(b4, 169u8, 3u8)
+    }
+}
+
+/// Copy of JPEG bytes with every APP2 `ICC_PROFILE` segment removed.
+fn strip_icc_chunks(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = data.len()
+    out.push(0xFFu8)
+    out.push(0xD8u8)
+    let i: u64 = 2u64
+    while i + 4u64 <= n {
+        if data[i] != 0xFFu8 { break }
+        let m = data[i + 1u64]
+        if m == 0xDAu8 {
+            out.push_bytes(data[i..n])
+            return out
+        }
+        let len = (data[i + 2u64].to_u64() << 8u64) | data[i + 3u64].to_u64()
+        if len < 2u64 || i + 2u64 + len > n { break }
+        let is_icc = m == 0xE2u8 && len > 16u64 && data[i + 4u64] == 'I' && data[i + 5u64] == 'C'
+            && data[i + 6u64] == 'C' && data[i + 7u64] == '_'
+        if !is_icc {
+            out.push_bytes(data[i..i + 2u64 + len])
+        }
+        i += 2u64 + len
+    }
+    out
+}
+
+test "CMYK JPEG without an embedded profile falls back to WIC's generic conversion" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let raw = std.sys.Fs.read("testdata/cmyk_swop.jpg")?
+        let stripped = strip_icc_chunks(std.Vec.view_of(raw))
+        let view: [u8] = std.Vec.view_of(stripped)
+        assert view.len() < raw.len()
+        assert imgv.jpeg_is_cmyk(view)
+        match imgv.wic_decode_cmyk(view, 0u32, 0u32) {
+            .Ok(img) => {
+                assert img.w == 400u32 && img.h == 280u32
+                assert img.pixels.len() == 400u64 * 280u64 * 4u64
+                // WIC's generic CMYK conversion gives (53,80,143) here, distinct from both the
+                // SWOP-profile result (8,91,169) and the naive multiply (7,78,253).
+                let (r, g, b, a) = img_pixel(img, 220u64, 70u64)
+                assert a == 255u8
+                assert close_u8(r, 53u8, 4u8) && close_u8(g, 80u8, 4u8) && close_u8(b, 143u8, 4u8)
+            }
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "big CMYK JPEG fit proxy is color-managed" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let proxy = imgv.load_file_for_view("testdata/big.jpg", 1080.0f32, 676.0f32, 1.0f32)?
+        assert proxy.lod && proxy.image.w == 1725u32 && proxy.image.h == 338u32
+        // Color-managed (WIC + SWOP profile) values; the old naive multiply produced
+        // (233,23,255) and (255,6,238) at these pixels.
+        let (r1, g1, b1, a1) = img_pixel(proxy.image, 918u64, 80u64)
+        assert a1 == 255u8
+        assert close_u8(r1, 227u8, 4u8) && close_u8(g1, 53u8, 6u8) && close_u8(b1, 148u8, 4u8)
+        let (r2, g2, b2, a2) = img_pixel(proxy.image, 1000u64, 162u64)
+        assert a2 == 255u8 && close_u8(r2, 236u8, 6u8) && close_u8(g2, 2u8, 6u8) && close_u8(b2, 127u8, 4u8)
+    }
+}
+
+test "save_file_info reports the color type of encoded files" {
+    provide { std.sys.SystemFs, imgv.Wic } {
+        let opaque = solid_img(8u32, 5u32, 90u8, 140u8, 210u8, 255u8)
+        let exts = ["png", "jpg", "webp", "bmp", "qoi", "ppm", "tga", "tiff"]
+        for ext in exts {
+            let p = "testdata/tmp_color_info.${ext}"
+            let saved = imgv.save_file(p, opaque)?
+            assert saved.bytes > 0u64
+            let back = imgv.load_file(p)?
+            assert back.file_bytes == saved.bytes
+            assert back.color == saved.color
+            std.sys.Fs.remove(p)?
+        }
+        // PNG drops a fully opaque alpha channel (RGB); a non-opaque image stays RGBA.
+        let p1 = "testdata/tmp_color_opaque.png"
+        let s1 = imgv.save_file(p1, opaque)?
+        assert s1.color == .Rgb
+        let back1 = imgv.load_file(p1)?
+        assert back1.color == .Rgb
+        std.sys.Fs.remove(p1)?
+
+        let alpha = solid_img(8u32, 5u32, 90u8, 140u8, 210u8, 128u8)
+        let p2 = "testdata/tmp_color_alpha.png"
+        let s2 = imgv.save_file(p2, alpha)?
+        assert s2.color == .Rgba
+        std.sys.Fs.remove(p2)?
+
+        // Overwrite variant: saving RGBA pixels as JPEG writes (and reports) RGB.
+        let p3 = "testdata/tmp_color_overwrite.jpg"
+        let s3 = imgv.save_file_overwrite(p3, alpha)?
+        assert s3.color == .Rgb
+        let back3 = imgv.load_file(p3)?
+        assert back3.color == .Rgb
+        std.sys.Fs.remove(p3)?
+    }
+}

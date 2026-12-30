@@ -1,0 +1,712 @@
+/// Print resolution (DPI) and source color type metadata: pure, bounds-checked header readers.
+namespace imgv
+
+/// Resolution assumed when a file stores no usable DPI (Windows' 96 DPI convention).
+pub const DEFAULT_DPI: f64 = 96.0
+
+/// Print resolution in dots per inch along each axis (f64, pixels per inch).
+@derive(Copy)
+pub struct Dpi {
+    x: f64 = 96.0
+    y: f64 = 96.0
+}
+
+/// Axes exchanged (for a document rotated a quarter turn).
+pub fn Dpi.swapped(d: Dpi) -> Dpi { Dpi { x: d.y, y: d.x } }
+
+/// Physical document size in inches: pixels / DPI for each axis.
+pub fn size_inches(w: u32, h: u32, dpi: Dpi) -> (f64, f64) {
+    (w.to_f64() / dpi.x, h.to_f64() / dpi.y)
+}
+
+/// Stored print resolution of `data` as dots per inch. Axes without usable metadata use
+/// [[DEFAULT_DPI]]. Never traps on malformed or truncated input.
+pub fn read_dpi(data: [u8], format: Format) -> Dpi {
+    match format {
+        .Png => png_dpi(data)
+        .Jpeg => jpeg_dpi(data)
+        .Tiff => match tiff_resolution(data) {
+            .Some(d) => d
+            .None => Dpi {}
+        }
+        .Bmp => bmp_dpi(data)
+        .Webp => webp_dpi(data)
+        _ => Dpi {}
+    }
+}
+
+/// Source color layout reported by the image header.
+@derive(Eq, Show, Copy)
+pub enum ColorType {
+    Gray
+    GrayAlpha
+    Rgb
+    Rgba
+    Indexed
+    Cmyk
+    Vector
+    Unknown
+}
+
+/// Short footer label: "Grayscale", "Gray+Alpha", "RGB", "RGBA", "Indexed", "CMYK",
+/// "Vector", "Unknown".
+pub fn ColorType.name(c: ColorType) -> str {
+    match c {
+        .Gray => "Grayscale"
+        .GrayAlpha => "Gray+Alpha"
+        .Rgb => "RGB"
+        .Rgba => "RGBA"
+        .Indexed => "Indexed"
+        .Cmyk => "CMYK"
+        .Vector => "Vector"
+        .Unknown => "Unknown"
+    }
+}
+
+/// Source color type from the file header. Pure, bounds-checked, never traps on malformed or
+/// truncated input; returns `.Unknown` when no color layout is recognizable.
+pub fn read_color_type(data: [u8], format: Format) -> ColorType {
+    match format {
+        .Png => png_color_type(data)
+        .Jpeg => jpeg_color_type(data)
+        .Gif => gif_color_type(data)
+        .Bmp => bmp_color_type(data)
+        .Webp => webp_color_type(data)
+        .Qoi => qoi_color_type(data)
+        .Ppm => ppm_color_type(data)
+        .Tga => tga_color_type(data)
+        .Tiff => tiff_color_type(data)
+        .Svg => .Vector
+        .Ico => ico_color_type(data)
+        .Avif | .Heic => avif_color_type(data)
+        .Unknown => .Unknown
+    }
+}
+
+// --- Shared bounds-checked byte access ------------------------------------------------------
+
+/// True when `d[at..at + len]` lies inside `d`; also avoids `at + len` overflow.
+fn has(d: [u8], at: u64, len: u64) -> bool {
+    at <= d.len() && d.len() - at >= len
+}
+
+fn starts_at(d: [u8], at: u64, pat: [u8]) -> bool {
+    if !has(d, at, pat.len()) { return false }
+    std.bytes.eq(d[at..at + pat.len()], pat)
+}
+
+// Callers check bounds with [[has]] before reading.
+
+fn be16(d: [u8], at: u64) -> u16 {
+    (d[at].to_u16() << 8u16) | d[at + 1u64].to_u16()
+}
+
+fn be32(d: [u8], at: u64) -> u32 {
+    (d[at].to_u32() << 24u32) | (d[at + 1u64].to_u32() << 16u32)
+        | (d[at + 2u64].to_u32() << 8u32) | d[at + 3u64].to_u32()
+}
+
+fn le16(d: [u8], at: u64) -> u16 {
+    d[at].to_u16() | (d[at + 1u64].to_u16() << 8u16)
+}
+
+fn le32(d: [u8], at: u64) -> u32 {
+    d[at].to_u32() | (d[at + 1u64].to_u32() << 8u32)
+        | (d[at + 2u64].to_u32() << 16u32) | (d[at + 3u64].to_u32() << 24u32)
+}
+
+fn be64(d: [u8], at: u64) -> u64 {
+    (be32(d, at).to_u64() << 32u64) | be32(d, at + 4u64).to_u64()
+}
+
+fn usable(v: f64) -> bool {
+    std.f64.is_finite(v) && v > 0.0
+}
+
+fn axis_or_default(v: f64) -> f64 {
+    if usable(v) { v } else { DEFAULT_DPI }
+}
+
+// --- PNG ------------------------------------------------------------------------------------
+
+/// PNG signature followed by chunks: u32 BE length, 4-byte type, payload, u32 CRC. Only `pHYs`
+/// matters: pixels per metre along X and Y (u32 BE each) plus a unit byte (1 = metre, 0 = aspect
+/// ratio only).
+fn png_dpi(data: [u8]) -> Dpi {
+    if !starts_at(data, 0u64, b"\x89PNG\r\n\x1a\n") { return Dpi {} }
+    let n = data.len()
+    let off: u64 = 8u64
+    let steps: u32 = 0u32
+    while steps < 65536u32 && off + 8u64 <= n {
+        steps += 1u32
+        let len = be32(data, off).to_u64()
+        let typ = off + 4u64
+        let payload = off + 8u64
+        if starts_at(data, typ, b"pHYs") {
+            if len < 9u64 || !has(data, payload, 9u64) { return Dpi {} }
+            if data[payload + 8u64] != 1u8 { return Dpi {} }
+            let x = be32(data, payload).to_f64() * 0.0254
+            let y = be32(data, payload + 4u64).to_f64() * 0.0254
+            return Dpi { x: axis_or_default(x), y: axis_or_default(y) }
+        }
+        if starts_at(data, typ, b"IDAT") || starts_at(data, typ, b"IEND") { return Dpi {} }
+        // Stop on a truncated chunk (payload or trailing CRC missing).
+        if len > n - payload || off + 12u64 + len > n { return Dpi {} }
+        off = off + 12u64 + len
+    }
+    Dpi {}
+}
+
+// --- TIFF / EXIF ----------------------------------------------------------------------------
+
+fn tiff_u16(t: [u8], at: u64, little: bool) -> u16 {
+    if little { le16(t, at) } else { be16(t, at) }
+}
+
+fn tiff_u32(t: [u8], at: u64, little: bool) -> u32 {
+    if little { le32(t, at) } else { be32(t, at) }
+}
+
+/// Reads a TIFF RATIONAL (two u32: numerator, denominator) at `off`; zero when out of bounds or
+/// the denominator is zero (callers treat non-positive values as unusable).
+fn rational(t: [u8], off: u64, little: bool) -> f64 {
+    if !has(t, off, 8u64) { return 0.0 }
+    let num = tiff_u32(t, off, little)
+    let den = tiff_u32(t, off + 4u64, little)
+    if den == 0u32 { return 0.0 }
+    num.to_f64() / den.to_f64()
+}
+
+/// Parses classic TIFF header (`II`/`MM`, magic 42, IFD0 offset) and IFD0 tags 282 XResolution,
+/// 283 YResolution (RATIONAL, count 1, offset relative to `t`) and 296 ResolutionUnit (SHORT,
+/// count 1). Usable only with unit 2 (inch) or 3 (cm); at least one positive axis is required.
+fn tiff_resolution(t: [u8]) -> Option<Dpi> {
+    if t.len() < 8u64 { return .None }
+    let little = if t[0] == 'I' && t[1] == 'I' { true }
+        else if t[0] == 'M' && t[1] == 'M' { false }
+        else { return .None }
+    if tiff_u16(t, 2u64, little) != 42u16 { return .None }
+    let ifd = tiff_u32(t, 4u64, little).to_u64()
+    if !has(t, ifd, 2u64) { return .None }
+    let count = tiff_u16(t, ifd, little).to_u64()
+    if !has(t, ifd + 2u64, count * 12u64) { return .None }
+    let unit: u16 = 0u16
+    let xres: f64 = 0.0
+    let yres: f64 = 0.0
+    let i: u64 = 0u64
+    while i < count {
+        let e = ifd + 2u64 + i * 12u64
+        let tag = tiff_u16(t, e, little)
+        let kind = tiff_u16(t, e + 2u64, little)
+        let n = tiff_u32(t, e + 4u64, little)
+        if tag == 296u16 {
+            if kind == 3u16 && n == 1u32 { unit = tiff_u16(t, e + 8u64, little) }
+        } else if tag == 282u16 || tag == 283u16 {
+            if kind == 5u16 && n == 1u32 {
+                let off = tiff_u32(t, e + 8u64, little).to_u64()
+                let v = rational(t, off, little)
+                if tag == 282u16 { xres = v } else { yres = v }
+            }
+        }
+        i += 1u64
+    }
+    let scale: f64 = 0.0
+    if unit == 2u16 { scale = 1.0 }
+    else if unit == 3u16 { scale = 2.54 }
+    else { return .None }
+    let x = xres * scale
+    let y = yres * scale
+    let ux = usable(x)
+    let uy = usable(y)
+    if !ux && !uy { return .None }
+    .Some(Dpi { x: if ux { x } else { DEFAULT_DPI }, y: if uy { y } else { DEFAULT_DPI } })
+}
+
+// --- JPEG -----------------------------------------------------------------------------------
+
+/// JPEG marker walk from after SOI. APP1 `Exif\0\0` payloads hold a TIFF header parsed by
+/// [[tiff_resolution]] (wins over JFIF); APP0 `JFIF\0` payloads hold unit (byte +7), Xdensity
+/// (u16 BE +8) and Ydensity (u16 BE +10); unit 1 = pixels/inch, 2 = pixels/cm, 0 = aspect only.
+fn jpeg_dpi(data: [u8]) -> Dpi {
+    let n = data.len()
+    if n < 2u64 || data[0] != 0xFFu8 || data[1] != 0xD8u8 { return Dpi {} }
+    let jfif: Option<Dpi> = .None
+    let pos: u64 = 2u64
+    let steps: u32 = 0u32
+    while steps < 4096u32 && pos < n {
+        steps += 1u32
+        if data[pos] != 0xFFu8 { break }
+        while pos < n && data[pos] == 0xFFu8 { pos += 1u64 }
+        if pos >= n { break }
+        let marker = data[pos]
+        pos += 1u64
+        if marker == 0x00u8 { continue }
+        if marker == 0xD9u8 || marker == 0xDAu8 { break }
+        if marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { continue }
+        if !has(data, pos, 2u64) { break }
+        let seg_len = be16(data, pos)
+        if seg_len < 2u16 { break }
+        let payload = pos + 2u64
+        let plen = seg_len.to_u64() - 2u64
+        if plen > n - payload { break }
+        let end = payload + plen
+        if marker == 0xE1u8 {
+            if plen >= 6u64 && starts_at(data, payload, b"Exif\x00\x00") {
+                match tiff_resolution(data[payload + 6u64..end]) {
+                    .Some(d) => return d
+                    .None => {}
+                }
+            }
+        } else if marker == 0xE0u8 {
+            if plen >= 12u64 && starts_at(data, payload, b"JFIF\x00") {
+                let unit = data[payload + 7u64]
+                if unit == 1u8 || unit == 2u8 {
+                    let scale = if unit == 1u8 { 1.0 } else { 2.54 }
+                    let x = be16(data, payload + 8u64).to_f64() * scale
+                    let y = be16(data, payload + 10u64).to_f64() * scale
+                    if usable(x) || usable(y) {
+                        jfif = .Some(Dpi { x: axis_or_default(x), y: axis_or_default(y) })
+                    }
+                }
+            }
+        }
+        pos = end
+    }
+    match jfif {
+        .Some(d) => d
+        .None => Dpi {}
+    }
+}
+
+// --- BMP ------------------------------------------------------------------------------------
+
+fn bmp_axis(raw: u32) -> f64 {
+    if raw == 0u32 || raw > 0x7FFF_FFFFu32 { return DEFAULT_DPI }
+    raw.to_f64() * 0.0254
+}
+
+/// `BM` file header (14 bytes) then DIB header whose size (u32 LE at 14) must be a known
+/// BITMAPINFOHEADER family size; signed biXPelsPerMeter/biYPelsPerMeter sit at offsets 38/42.
+fn bmp_dpi(data: [u8]) -> Dpi {
+    if data.len() < 46u64 || data[0] != 'B' || data[1] != 'M' { return Dpi {} }
+    let hdr = le32(data, 14u64)
+    if hdr != 40u32 && hdr != 52u32 && hdr != 56u32 && hdr != 108u32 && hdr != 124u32 {
+        return Dpi {}
+    }
+    Dpi { x: bmp_axis(le32(data, 38u64)), y: bmp_axis(le32(data, 42u64)) }
+}
+
+// --- WebP -----------------------------------------------------------------------------------
+
+/// RIFF/WEBP: u32 LE size at +4 (includes `WEBP` and chunks), chunks from offset 12 with a
+/// 4-byte fourcc, u32 LE payload size, payload and a pad byte when the size is odd. An `EXIF`
+/// payload is either `Exif\0\0` + TIFF header or a bare TIFF header.
+fn webp_dpi(data: [u8]) -> Dpi {
+    let n = data.len()
+    if n < 12u64 || !starts_at(data, 0u64, b"RIFF") || !starts_at(data, 8u64, b"WEBP") {
+        return Dpi {}
+    }
+    let riff_size = le32(data, 4u64).to_u64()
+    if riff_size < 4u64 { return Dpi {} }
+    let declared = 8u64 + riff_size
+    let end = if declared > n { n } else { declared }
+    let off: u64 = 12u64
+    let steps: u32 = 0u32
+    while steps < 65536u32 && off + 8u64 <= end {
+        steps += 1u32
+        let size = le32(data, off + 4u64).to_u64()
+        let payload = off + 8u64
+        if size > end - payload { break }
+        if starts_at(data, off, b"EXIF") {
+            let tiff = if size >= 6u64 && starts_at(data, payload, b"Exif\x00\x00") {
+                payload + 6u64
+            } else {
+                payload
+            }
+            match tiff_resolution(data[tiff..payload + size]) {
+                .Some(d) => return d
+                .None => return Dpi {}
+            }
+        }
+        off = payload + size + (size & 1u64)
+    }
+    Dpi {}
+}
+
+// --- Color type: shared probe access --------------------------------------------------------
+
+/// The image package's default 32 MP pixel cap rejects large camera/print files such as the
+/// 37.3 MP `testdata/big.jpg`, so color-type probing uses its hard raster ceiling instead.
+fn color_probe_caps() -> image.Caps {
+    image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: 4096u64 }
+}
+
+fn probe_header(data: [u8]) -> Option<image.Header> {
+    image.probe(data, color_probe_caps())
+}
+
+// --- Color type: PNG ------------------------------------------------------------------------
+
+/// PNG signature, 13-byte IHDR (color type at payload + 9), then chunks until IDAT/IEND or the
+/// end of the data. A `tRNS` before IDAT promotes Gray to GrayAlpha and Rgb to Rgba without
+/// changing Indexed. Any chunk whose payload and 4-byte CRC fall outside `data` is malformed.
+fn png_color_type(data: [u8]) -> ColorType {
+    if !starts_at(data, 0u64, b"\x89PNG\r\n\x1a\n") { return .Unknown }
+    // Signature (8) + chunk length (4) + "IHDR" (4) + payload (13) + CRC (4) = 33 bytes.
+    let n = data.len()
+    if n < 33u64 { return .Unknown }
+    if be32(data, 8u64) != 13u32 || !starts_at(data, 12u64, b"IHDR") { return .Unknown }
+    let out: ColorType = match data[25u64] {
+        0 => .Gray
+        2 => .Rgb
+        3 => .Indexed
+        4 => .GrayAlpha
+        6 => .Rgba
+        _ => return .Unknown
+    }
+    let off: u64 = 33u64
+    let steps: u32 = 0u32
+    while steps < 65536u32 && off + 8u64 <= n {
+        steps += 1u32
+        let len = be32(data, off).to_u64()
+        let typ = off + 4u64
+        let payload = off + 8u64
+        // Chunk header plus payload and trailing CRC must all lie within `data`.
+        if len > n - payload { return .Unknown }
+        if n - payload - len < 4u64 { return .Unknown }
+        if starts_at(data, typ, b"IDAT") || starts_at(data, typ, b"IEND") { return out }
+        if starts_at(data, typ, b"tRNS") {
+            if out == .Gray { out = .GrayAlpha }
+            else if out == .Rgb { out = .Rgba }
+        }
+        off = payload + len + 4u64
+    }
+    out
+}
+
+// --- Color type: probe-backed formats -------------------------------------------------------
+
+/// JPEG SOF component count: 1 gray, 3 RGB, 4 CMYK/YCCK (reported as RGB by Pillow).
+fn jpeg_color_type(data: [u8]) -> ColorType {
+    let .Some(h) = probe_header(data) else { return .Unknown }
+    match h.channels {
+        1 => .Gray
+        3 => .Rgb
+        4 => .Cmyk
+        _ => .Unknown
+    }
+}
+
+/// GIF is palette-based by definition, even when its header probe reports one channel.
+fn gif_color_type(data: [u8]) -> ColorType {
+    if starts_at(data, 0u64, b"GIF87a") || starts_at(data, 0u64, b"GIF89a") { return .Indexed }
+    if probe_header(data) is .Some(_) { return .Indexed }
+    .Unknown
+}
+
+/// BMP probe channels: 1 for palette depths, 3 for truecolor without an alpha mask, 4 when a
+/// V4/V5 BITFIELDS header declares a non-zero alpha mask.
+fn bmp_color_type(data: [u8]) -> ColorType {
+    let .Some(h) = probe_header(data) else { return .Unknown }
+    match h.channels {
+        1 => .Indexed
+        3 => .Rgb
+        4 => .Rgba
+        _ => .Unknown
+    }
+}
+
+fn webp_color_type(data: [u8]) -> ColorType {
+    let .Some(h) = probe_header(data) else { return .Unknown }
+    match h.channels {
+        3 => .Rgb
+        4 => .Rgba
+        _ => .Unknown
+    }
+}
+
+/// QOI header channels (byte 12). Falls back to the raw `qoif` header when the probe rejects
+/// the stream (for example a missing end marker).
+fn qoi_color_type(data: [u8]) -> ColorType {
+    let channels = match probe_header(data) {
+        .Some(h) => h.channels
+        .None => if starts_at(data, 0u64, b"qoif") && data.len() >= 14u64 { data[12u64] } else { 0u8 }
+    }
+    match channels {
+        3 => .Rgb
+        4 => .Rgba
+        _ => .Unknown
+    }
+}
+
+/// Netpbm magic: `P3`/`P6` are RGB; `P1`/`P2`/`P4`/`P5` carry one gray sample. The image probe
+/// only handles P3/P6, so the magic byte covers the bitmap/gray variants too.
+fn ppm_color_type(data: [u8]) -> ColorType {
+    if data.len() < 2u64 || data[0] != 'P' { return .Unknown }
+    let kind = data[1]
+    if kind == '3' || kind == '6' { return .Rgb }
+    if kind == '1' || kind == '2' || kind == '4' || kind == '5' { return .Gray }
+    .Unknown
+}
+
+/// 18-byte TGA header, independent of the optional TGA 2.0 footer: image type at byte 2 (low
+/// 3 bits: 1 color-mapped, 2 true-color, 3 grayscale; RLE adds 8), width/height u16 LE at
+/// 12/14, pixel depth at 16 and alpha depth in the low nibble of byte 17.
+fn tga_color_type(data: [u8]) -> ColorType {
+    if data.len() < 18u64 { return .Unknown }
+    let kind = data[2u64] & 7u8
+    let width = le16(data, 12u64)
+    let height = le16(data, 14u64)
+    if width == 0u16 || height == 0u16 { return .Unknown }
+    let depth = data[16u64]
+    let alpha_bits = data[17u64] & 0x0Fu8
+    if kind == 1u8 { return .Indexed }
+    if kind == 2u8 {
+        if depth == 32u8 && alpha_bits != 0u8 { return .Rgba }
+        if depth == 15u8 || depth == 16u8 || depth == 24u8 || depth == 32u8 { return .Rgb }
+        return .Unknown
+    }
+    if kind == 3u8 {
+        if depth == 16u8 && alpha_bits != 0u8 { return .GrayAlpha }
+        if depth == 8u8 || depth == 16u8 { return .Gray }
+        return .Unknown
+    }
+    .Unknown
+}
+
+// --- Color type: TIFF -----------------------------------------------------------------------
+
+/// IFD0 tag 262 (PhotometricInterpretation, SHORT count >= 1) from a classic TIFF header.
+/// `.None` when the header or IFD is malformed or the tag is absent or has another type.
+fn tiff_photometric(data: [u8]) -> Option<u16> {
+    if data.len() < 8u64 { return .None }
+    let little = if data[0] == 'I' && data[1] == 'I' { true }
+        else if data[0] == 'M' && data[1] == 'M' { false }
+        else { return .None }
+    if tiff_u16(data, 2u64, little) != 42u16 { return .None }
+    let ifd = tiff_u32(data, 4u64, little).to_u64()
+    if !has(data, ifd, 2u64) { return .None }
+    let count = tiff_u16(data, ifd, little).to_u64()
+    if !has(data, ifd + 2u64, count * 12u64) { return .None }
+    let i: u64 = 0u64
+    while i < count {
+        let e = ifd + 2u64 + i * 12u64
+        if tiff_u16(data, e, little) == 262u16 {
+            let kind = tiff_u16(data, e + 2u64, little)
+            let n = tiff_u32(data, e + 4u64, little)
+            if kind != 3u16 || n < 1u32 { return .None }
+            // SHORT value sits in the first two bytes of the 4-byte value field.
+            return .Some(tiff_u16(data, e + 8u64, little))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// TIFF color layout from photometric tag 262, using probed channels and alpha for the ambiguous
+/// gray/RGB cases. `image.probe` only accepts photometric 0..3, so photometric 4/5/6 still map
+/// from the header tag (with no alpha and zero channels) when the probe rejects the layout.
+/// Without a usable tag 262 the probed channel count is the fallback.
+fn tiff_color_type(data: [u8]) -> ColorType {
+    let probe = probe_header(data)
+    let channels: u8 = match probe { .Some(h) => h.channels, .None => 0u8 }
+    let has_alpha = match probe { .Some(h) => h.has_alpha, .None => false }
+    match tiff_photometric(data) {
+        .Some(photo) => match photo {
+            0 | 1 => if has_alpha || channels >= 2u8 { .GrayAlpha } else { .Gray }
+            2 => if has_alpha || channels >= 4u8 { .Rgba } else { .Rgb }
+            3 => .Indexed
+            4 => .Gray
+            5 => .Cmyk
+            6 => if has_alpha { .Rgba } else { .Rgb }
+            _ => .Unknown
+        }
+        .None => match channels {
+            1 => .Gray
+            2 => .GrayAlpha
+            3 => .Rgb
+            4 => .Rgba
+            _ => .Unknown
+        }
+    }
+}
+
+// --- Color type: ICO / CUR ------------------------------------------------------------------
+
+/// ICO/CUR directory: reserved u16 (0), type u16 (1 ICO, 2 CUR), count u16 at 4, then 16-byte
+/// entries (width +0, height +1 where 0 means 256, size u32 at +8, offset u32 at +12). Picks
+/// the largest-area entry whose payload lies inside `data` (ties keep the first).
+fn ico_color_type(data: [u8]) -> ColorType {
+    if data.len() < 6u64 { return .Unknown }
+    if le16(data, 0u64) != 0u16 { return .Unknown }
+    let kind = le16(data, 2u64)
+    if kind != 1u16 && kind != 2u16 { return .Unknown }
+    let count = le16(data, 4u64).to_u64()
+    if count == 0u64 || !has(data, 6u64, count * 16u64) { return .Unknown }
+    let found = false
+    let best_area: u64 = 0u64
+    let best_at: u64 = 0u64
+    let best_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let e = 6u64 + i * 16u64
+        let w: u64 = if data[e] == 0u8 { 256u64 } else { data[e].to_u64() }
+        let h: u64 = if data[e + 1u64] == 0u8 { 256u64 } else { data[e + 1u64].to_u64() }
+        let size = le32(data, e + 8u64).to_u64()
+        let off = le32(data, e + 12u64).to_u64()
+        if has(data, off, size) {
+            let area = w * h
+            if !found || area > best_area {
+                found = true
+                best_area = area
+                best_at = off
+                best_len = size
+            }
+        }
+        i += 1u64
+    }
+    if !found { return .Unknown }
+    ico_payload_color(data[best_at..best_at + best_len])
+}
+
+/// ICO entry payload: an embedded PNG stream, or a DIB whose bit count sits at payload + 14 for
+/// BITMAPINFOHEADER (header size >= 40) and at payload + 10 for BITMAPCOREHEADER (size 12).
+fn ico_payload_color(payload: [u8]) -> ColorType {
+    if starts_at(payload, 0u64, b"\x89PNG\r\n\x1a\n") { return png_color_type(payload) }
+    if payload.len() < 4u64 { return .Unknown }
+    let hdr = le32(payload, 0u64)
+    let bits: u16 = if hdr == 12u32 {
+        if payload.len() < 12u64 { return .Unknown }
+        le16(payload, 10u64)
+    } else if hdr >= 40u32 {
+        if payload.len() < 16u64 { return .Unknown }
+        le16(payload, 14u64)
+    } else {
+        return .Unknown
+    }
+    match bits {
+        32 => .Rgba
+        24 => .Rgb
+        16 => .Rgb
+        1 | 4 | 8 => .Indexed
+        _ => .Unknown
+    }
+}
+
+// --- Color type: AVIF / HEIC ----------------------------------------------------------------
+
+@derive(Copy)
+struct IsoBox {
+    payload: u64 = 0u64
+    end: u64 = 0u64
+}
+
+@derive(Copy)
+enum IsoChild {
+    Found(IsoBox)
+    Missing
+    Malformed
+}
+
+/// Reads the ISOBMFF box header at `at` inside a parent ending at `end`: size u32 BE plus a
+/// 4-byte type; size 1 adds a u64 BE largesize at +8 (16-byte header), size 0 spans the rest of
+/// the parent. Returns the payload range; `.None` when the header is truncated, the size is
+/// smaller than its header, or the box runs past `end`.
+fn iso_box(d: [u8], at: u64, end: u64) -> Option<IsoBox> {
+    if at > end || end - at < 8u64 { return .None }
+    let raw_size = be32(d, at).to_u64()
+    let hdr: u64 = 8u64
+    let total: u64 = raw_size
+    if raw_size == 1u64 {
+        if end - at < 16u64 { return .None }
+        hdr = 16u64
+        total = be64(d, at + 8u64)
+    } else if raw_size == 0u64 {
+        total = end - at
+    }
+    if total < hdr || total > end - at { return .None }
+    .Some(IsoBox { payload: at + hdr, end: at + total })
+}
+
+/// First direct child box named `kind` inside `[start, end)`. Any malformed sibling makes the
+/// whole range `.Malformed`.
+fn iso_find(d: [u8], start: u64, end: u64, kind: [u8]) -> IsoChild {
+    let at = start
+    let found: Option<IsoBox> = .None
+    while at < end {
+        let .Some(b) = iso_box(d, at, end) else { return .Malformed }
+        if found is .None && starts_at(d, at + 4u64, kind) { found = .Some(b) }
+        at = b.end
+    }
+    match found {
+        .Some(b) => .Found(b)
+        .None => .Missing
+    }
+}
+
+/// True when the aux_type of an `auxC` FullBox payload (after its 4 version/flags bytes)
+/// contains the ASCII sequence `alpha`.
+fn auxc_has_alpha(d: [u8], payload: u64, end: u64) -> bool {
+    if end - payload < 4u64 { return false }
+    let at = payload + 4u64
+    while at + 5u64 <= end {
+        if starts_at(d, at, b"alpha") { return true }
+        at += 1u64
+    }
+    false
+}
+
+/// AVIF/HEIC: top-level `meta` FullBox → `iprp` → `ipco`. The first `pixi` FullBox inside `ipco`
+/// gives the channel count after its 4 version/flags bytes and the channel count's bit-depth
+/// bytes; any `auxC` FullBox whose aux_type mentions `alpha` marks an alpha auxiliary image.
+fn avif_color_type(data: [u8]) -> ColorType {
+    let n = data.len()
+    let meta: Option<IsoBox> = .None
+    let at: u64 = 0u64
+    while at < n {
+        let .Some(b) = iso_box(data, at, n) else { return .Unknown }
+        if starts_at(data, at + 4u64, b"meta") {
+            meta = .Some(b)
+            break
+        }
+        at = b.end
+    }
+    let .Some(meta_box) = meta else { return .Unknown }
+    // `meta` is a FullBox: 4 bytes version/flags precede its children.
+    if meta_box.end - meta_box.payload < 4u64 { return .Unknown }
+    let iprp = match iso_find(data, meta_box.payload + 4u64, meta_box.end, b"iprp") {
+        .Found(b) => b
+        .Missing | .Malformed => return .Unknown
+    }
+    let ipco = match iso_find(data, iprp.payload, iprp.end, b"ipco") {
+        .Found(b) => b
+        .Missing | .Malformed => return .Unknown
+    }
+    let channels: Option<u8> = .None
+    let alpha_aux = false
+    let child: u64 = ipco.payload
+    while child < ipco.end {
+        let .Some(b) = iso_box(data, child, ipco.end) else { return .Unknown }
+        if starts_at(data, child + 4u64, b"pixi") {
+            if channels is .None {
+                if b.end - b.payload < 5u64 { return .Unknown }
+                let count = data[b.payload + 4u64]
+                if b.end - b.payload < 5u64 + count.to_u64() { return .Unknown }
+                channels = .Some(count)
+            }
+        } else if starts_at(data, child + 4u64, b"auxC") {
+            if auxc_has_alpha(data, b.payload, b.end) { alpha_aux = true }
+        }
+        child = b.end
+    }
+    match channels {
+        .None => .Unknown
+        .Some(count) => match count {
+            1 => if alpha_aux { .GrayAlpha } else { .Gray }
+            2 => .GrayAlpha
+            3 => if alpha_aux { .Rgba } else { .Rgb }
+            4 => .Rgba
+            _ => .Unknown
+        }
+    }
+}

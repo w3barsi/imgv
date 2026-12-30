@@ -1,0 +1,166 @@
+namespace imgv_tests
+
+test "format from extension and path" {
+    assert imgv.Format.from_extension("png") == .Png
+    assert imgv.Format.from_extension("JPG") == .Jpeg
+    assert imgv.Format.from_extension(".jpeg") == .Jpeg
+    assert imgv.Format.from_extension("jpe") == .Jpeg
+    assert imgv.Format.from_extension("gif") == .Gif
+    assert imgv.Format.from_extension("webp") == .Webp
+    assert imgv.Format.from_extension("bmp") == .Bmp
+    assert imgv.Format.from_extension("qoi") == .Qoi
+    assert imgv.Format.from_extension("ppm") == .Ppm
+    assert imgv.Format.from_extension("tga") == .Tga
+    assert imgv.Format.from_extension("tif") == .Tiff
+    assert imgv.Format.from_extension("tiff") == .Tiff
+    assert imgv.Format.from_extension("svg") == .Svg
+    assert imgv.Format.from_extension("ico") == .Ico
+    assert imgv.Format.from_extension("cur") == .Ico
+    assert imgv.Format.from_extension("AVIF") == .Avif
+    assert imgv.Format.from_extension("heic") == .Heic
+    assert imgv.Format.from_extension("heif") == .Heic
+    assert imgv.Format.from_extension("txt") == .Unknown
+    assert imgv.Format.from_extension("") == .Unknown
+    assert imgv.Format.from_path("C:\\pics\\a.b.heic") == .Heic
+    assert imgv.Format.from_path("C:/pics/photo.WEBP") == .Webp
+    assert imgv.Format.from_path("C:\\pics.v2\\noext") == .Unknown
+    assert imgv.Format.is_image_path("dir/x.png")
+    assert !imgv.Format.is_image_path("dir/x.doc")
+}
+
+test "format sniff magic bytes" {
+    let png = b"\x89PNG\r\n\x1a\nrest"
+    assert imgv.Format.sniff(png) == .Png
+    let jpg = b"\xff\xd8\xff\xe0"
+    assert imgv.Format.sniff(jpg) == .Jpeg
+    let gif = b"GIF89a...."
+    assert imgv.Format.sniff(gif) == .Gif
+    let webp = b"RIFF\x10\x00\x00\x00WEBPVP8 "
+    assert imgv.Format.sniff(webp) == .Webp
+    let bmp = b"BM\x00\x00"
+    assert imgv.Format.sniff(bmp) == .Bmp
+    let qoi = b"qoif\x00\x00"
+    assert imgv.Format.sniff(qoi) == .Qoi
+    let ppm = b"P6\n1 1\n255\n"
+    assert imgv.Format.sniff(ppm) == .Ppm
+    let tif_le = b"II\x2a\x00\x08\x00"
+    assert imgv.Format.sniff(tif_le) == .Tiff
+    let tif_be = b"MM\x00\x2a\x00\x00"
+    assert imgv.Format.sniff(tif_be) == .Tiff
+    let ico = b"\x00\x00\x01\x00\x01\x00"
+    assert imgv.Format.sniff(ico) == .Ico
+    let cur = b"\x00\x00\x02\x00\x01\x00"
+    assert imgv.Format.sniff(cur) == .Ico
+    let junk = b"hello world this is plain text"
+    assert imgv.Format.sniff(junk) == .Unknown
+    // An uncompressed true-color TGA header starts 00 00 02 00 00 00: not a CUR.
+    let tga_head = b"\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert imgv.Format.sniff(tga_head) != .Ico
+}
+
+test "format sniff ftyp brands" {
+    let avif = b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00mif1avif"
+    assert imgv.Format.sniff(avif) == .Avif
+    let heic = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"
+    assert imgv.Format.sniff(heic) == .Heic
+    let mif1 = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00heic"
+    assert imgv.Format.sniff(mif1) == .Heic
+    let avis = b"\x00\x00\x00\x18ftypavis\x00\x00\x00\x00msf1"
+    assert imgv.Format.sniff(avis) == .Avif
+    let mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isom"
+    assert imgv.Format.sniff(mp4) == .Unknown
+}
+
+test "format sniff svg and tga" {
+    let svg1 = "<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+    assert imgv.Format.sniff(svg1) == .Svg
+    let svg2 = "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"x\"><SVG width=\"10\">"
+    assert imgv.Format.sniff(svg2) == .Svg
+    let not_svg = "<html><body>svg</body></html>"
+    assert imgv.Format.sniff(not_svg) == .Unknown
+    // TGA with TRUEVISION-XFILE footer
+    let tga = std.Vec.zeroed_u8(40u64)
+    let sig = "TRUEVISION-XFILE.\x00"
+    let start = 40u64 - 18u64
+    for i in 0..18u64 {
+        std.Vec.set(mut tga, start + i, sig.byte(i))?
+    }
+    assert imgv.Format.sniff(tga.view_of()) == .Tga
+}
+
+test "format detect prefers content over extension" {
+    let png = b"\x89PNG\r\n\x1a\nrest"
+    assert imgv.Format.detect("photo.jpg", png) == .Png
+    assert imgv.Format.detect("photo.svg", png) == .Png
+    assert imgv.Format.detect("photo.tga", b"not a known magic") == .Tga
+    assert imgv.Format.detect("photo.unknown", b"not a known magic") == .Unknown
+}
+
+test "format names and extension lists" {
+    assert imgv.Format.name(.Png) == "PNG"
+    assert imgv.Format.name(.Avif) == "AVIF"
+    assert imgv.Format.name(.Heic) == "HEIC"
+    assert imgv.Format.name(.Ico) == "ICO"
+    assert imgv.Format.ext(.Jpeg) == "jpg"
+    assert imgv.Format.ext(.Heic) == "heic"
+    assert imgv.Format.can_encode(.Png)
+    assert imgv.Format.can_encode(.Jpeg)
+    assert imgv.Format.can_encode(.Webp)
+    assert imgv.Format.can_encode(.Bmp)
+    assert !imgv.Format.can_encode(.Svg)
+    assert !imgv.Format.can_encode(.Avif)
+    assert !imgv.Format.can_encode(.Heic)
+    let open = imgv.open_extensions()
+    let saves = imgv.save_extensions()
+    assert open.len() > 15u64
+    assert saves.len() >= 6u64
+    let found_avif = false
+    for e in open {
+        if e == "avif" { found_avif = true }
+    }
+    assert found_avif
+}
+
+test "paths with non-ASCII names slice safely" {
+    let p = "C:\\照片\\猫の写真.jpeg"
+    assert imgv.base_name(p) == "猫の写真.jpeg"
+    assert imgv.path_extension(p) == "jpeg"
+    assert imgv.Format.from_path(p) == .Jpeg
+    assert imgv.Format.from_extension("PNG") == .Png
+    let q = "/home/用户/naïve image.AVIF"
+    assert imgv.base_name(q) == "naïve image.AVIF"
+    assert imgv.path_extension(q) == "AVIF"
+    assert imgv.Format.from_path(q) == .Avif
+    assert imgv.slice_str("héllo", 0u64, 6u64) == "héllo"
+    assert imgv.slice_str("héllo", 1u64, 3u64) == "é"
+}
+
+test "natural sort orders numbered names" {
+    // Manual insertion sort with nat_cmp.
+    let ys: Vec<str> = ["img10.png", "img2.png", "img1.png", "IMG3.png", "img2a.png", "10.jpg", "2.jpg"]
+    let i: u64 = 1u64
+    while i < ys.len() {
+        let cur = ys[i].clone()
+        let j: u64 = i
+        let pos: u64 = i
+        while j > 0u64 {
+            if imgv.nat_cmp(ys[j - 1u64], cur) <= 0i32 { break }
+            std.Vec.set(mut ys, j, ys[j - 1u64].clone())?
+            j -= 1u64
+            pos = j
+        }
+        std.Vec.set(mut ys, pos, cur)?
+        i += 1u64
+    }
+    assert ys[0] == "2.jpg"
+    assert ys[1] == "10.jpg"
+    assert ys[2] == "img1.png"
+    assert ys[3] == "img2.png"
+    assert ys[4] == "img2a.png"
+    assert ys[5] == "IMG3.png"
+    assert ys[6] == "img10.png"
+    assert imgv.nat_cmp("a2", "a10") < 0i32
+    assert imgv.nat_cmp("a10", "a2") > 0i32
+    assert imgv.nat_cmp("a", "a") == 0i32
+    assert imgv.nat_cmp("A", "a") != 0i32
+}

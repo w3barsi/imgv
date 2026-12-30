@@ -1,0 +1,352 @@
+/// Image format identification: extension table, content sniffing and natural filename order.
+namespace imgv
+
+@derive(Eq, Show, Copy)
+pub enum Format {
+    Png
+    Jpeg
+    Gif
+    Webp
+    Bmp
+    Qoi
+    Ppm
+    Tga
+    Tiff
+    Svg
+    Ico
+    Avif
+    Heic
+    Unknown
+}
+
+/// Short uppercase format name for status displays.
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Png => "PNG"
+        .Jpeg => "JPEG"
+        .Gif => "GIF"
+        .Webp => "WebP"
+        .Bmp => "BMP"
+        .Qoi => "QOI"
+        .Ppm => "PPM"
+        .Tga => "TGA"
+        .Tiff => "TIFF"
+        .Svg => "SVG"
+        .Ico => "ICO"
+        .Avif => "AVIF"
+        .Heic => "HEIC"
+        .Unknown => "unknown"
+    }
+}
+
+/// Canonical lowercase extension (without the dot) used when suggesting a save name.
+pub fn Format.ext(f: Format) -> str {
+    match f {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Gif => "gif"
+        .Webp => "webp"
+        .Bmp => "bmp"
+        .Qoi => "qoi"
+        .Ppm => "ppm"
+        .Tga => "tga"
+        .Tiff => "tiff"
+        .Svg => "svg"
+        .Ico => "ico"
+        .Avif => "avif"
+        .Heic => "heic"
+        .Unknown => "png"
+    }
+}
+
+/// Formats imgv can write back to disk.
+pub fn Format.can_encode(f: Format) -> bool {
+    match f {
+        .Png | .Jpeg | .Webp | .Bmp | .Qoi | .Ppm | .Tga | .Tiff => true
+        _ => false
+    }
+}
+
+/// Copies the UTF-8 byte range `[from, to)` of `s` into a new `str` without per-byte ASCII
+/// restrictions (cut at ASCII delimiters or any scalar boundary). Falls back to a full copy if
+/// the range is not valid UTF-8.
+pub fn slice_str(s: str, from: u64, to: u64) -> str {
+    let n = s.len()
+    if from >= to || from >= n { return "" }
+    let hi = if to > n { n } else { to }
+    let raw = std.bytes.Bytes.with_capacity(hi - from)
+    let bytes: [u8] = s
+    raw.push_bytes(bytes[from..hi])
+    match try { raw.into_str()? } {
+        .Ok(v) => v
+        .Err(_) => s.clone()
+    }
+}
+
+/// Maps a bare extension (with or without a leading dot, any case) to a format.
+pub fn Format.from_extension(ext: str) -> Format {
+    let raw = if ext.len() > 0u64 && ext.byte(0u64) == '.' {
+        slice_str(ext, 1u64, ext.len())
+    } else {
+        ext
+    }
+    let e = std.text.ascii_lower_str(raw)
+    if e == "png" { return .Png }
+    if e == "jpg" || e == "jpeg" || e == "jpe" || e == "jfif" { return .Jpeg }
+    if e == "gif" { return .Gif }
+    if e == "webp" { return .Webp }
+    if e == "bmp" || e == "dib" { return .Bmp }
+    if e == "qoi" { return .Qoi }
+    if e == "ppm" || e == "pgm" || e == "pbm" || e == "pnm" { return .Ppm }
+    if e == "tga" || e == "tpic" { return .Tga }
+    if e == "tif" || e == "tiff" { return .Tiff }
+    if e == "svg" { return .Svg }
+    if e == "ico" || e == "cur" { return .Ico }
+    if e == "avif" { return .Avif }
+    if e == "heic" || e == "heif" || e == "hif" { return .Heic }
+    .Unknown
+}
+
+/// Last path component (after both `/` and `\`, since Windows paths reach us with either).
+pub fn base_name(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { start = i + 1u64 }
+        i += 1u64
+    }
+    slice_str(path, start, n)
+}
+
+/// Extension of the final path component (empty when there is none).
+pub fn path_extension(path: str) -> str {
+    let name = base_name(path)
+    let n = name.len()
+    let dot: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        if name.byte(i) == '.' { dot = .Some(i) }
+        i += 1u64
+    }
+    match dot {
+        .Some(at) => slice_str(name, at + 1u64, n)
+        .None => ""
+    }
+}
+
+/// Format implied by the path's extension.
+pub fn Format.from_path(path: str) -> Format {
+    Format.from_extension(path_extension(path))
+}
+
+/// True when the filename has an extension imgv can open.
+pub fn Format.is_image_path(path: str) -> bool {
+    Format.from_path(path) != .Unknown
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn ascii_fold_eq(data: [u8], at: u64, lower_lit: str) -> bool {
+    if at + lower_lit.len() > data.len() { return false }
+    let i: u64 = 0u64
+    while i < lower_lit.len() {
+        if lower_ascii(data[at + i]) != lower_lit.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Content sniff overrides extension. Returns `.Unknown` when the bytes are not recognized;
+/// TGA has no leading magic and is detected from its optional `TRUEVISION-XFILE` footer here
+/// (the loader also tries TGA when the extension says so).
+pub fn Format.sniff(data: [u8]) -> Format {
+    let n = data.len()
+    if n >= 8u64
+        && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4Eu8 && data[3] == 0x47u8
+        && data[4] == 0x0Du8 && data[5] == 0x0Au8 && data[6] == 0x1Au8 && data[7] == 0x0Au8
+    {
+        return .Png
+    }
+    if n >= 3u64 && data[0] == 0xFFu8 && data[1] == 0xD8u8 && data[2] == 0xFFu8 { return .Jpeg }
+    if n >= 6u64 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8'
+        && (data[4] == '7' || data[4] == '9') && data[5] == 'a'
+    {
+        return .Gif
+    }
+    if n >= 12u64 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+        && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P'
+    {
+        return .Webp
+    }
+    if n >= 2u64 && data[0] == 'B' && data[1] == 'M' { return .Bmp }
+    if n >= 4u64 && data[0] == 'q' && data[1] == 'o' && data[2] == 'i' && data[3] == 'f' { return .Qoi }
+    if n >= 2u64 && data[0] == 'P' && data[1] >= '1' && data[1] <= '6'
+        && (n == 2u64 || std.text.is_ascii_space(data[2]))
+    {
+        return .Ppm
+    }
+    if n >= 4u64
+        && ((data[0] == 'I' && data[1] == 'I' && data[2] == 42u8 && data[3] == 0u8)
+            || (data[0] == 'M' && data[1] == 'M' && data[2] == 0u8 && data[3] == 42u8))
+    {
+        return .Tiff
+    }
+    // ICO/CUR directory: reserved 0, type 1 or 2, non-zero image count. The count check keeps
+    // uncompressed TGA headers (00 00 02 00 00 00 ...) from being mistaken for a CUR.
+    if n >= 6u64 && data[0] == 0u8 && data[1] == 0u8 && (data[2] == 1u8 || data[2] == 2u8) && data[3] == 0u8
+        && (data[4] != 0u8 || data[5] != 0u8)
+    {
+        return .Ico
+    }
+    if n >= 12u64 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p' {
+        let ft = sniff_ftyp(data)
+        if ft != .Unknown { return ft }
+    }
+    if n >= 4u64 && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F' { return .Unknown }
+    if looks_svg(data) { return .Svg }
+    if n >= 18u64 && ascii_fold_eq(data, n - 18u64, "truevision-xfile.") && data[n - 1u64] == 0u8 {
+        return .Tga
+    }
+    .Unknown
+}
+
+fn brand_at(data: [u8], at: u64) -> str {
+    if at + 4u64 > data.len() { return "" }
+    let raw = std.bytes.Bytes.with_capacity(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        raw.push_byte(lower_ascii(data[at + i]))
+        i += 1u64
+    }
+    match try { raw.into_str()? } {
+        .Ok(v) => v
+        .Err(_) => ""
+    }
+}
+
+fn sniff_ftyp(data: [u8]) -> Format {
+    let n = data.len()
+    let raw_size = (data[0].to_u64() << 24u64) | (data[1].to_u64() << 16u64)
+        | (data[2].to_u64() << 8u64) | data[3].to_u64()
+    let size = if raw_size == 0u64 || raw_size > n { n } else { raw_size }
+    let avif = false
+    let heif = false
+    let off: u64 = 8u64
+    while off + 4u64 <= size {
+        let b = brand_at(data, off)
+        if b == "avif" || b == "avis" { avif = true }
+        else if b == "heic" || b == "heix" || b == "hevc" || b == "hevx" || b == "heim"
+            || b == "heis" || b == "hevm" || b == "hevs" || b == "mif1" || b == "msf1" || b == "heif"
+        {
+            heif = true
+        }
+        off += 4u64
+    }
+    if avif { .Avif } else if heif { .Heic } else { .Unknown }
+}
+
+fn looks_svg(data: [u8]) -> bool {
+    let n = data.len()
+    let limit = if n < 4096u64 { n } else { 4096u64 }
+    let i: u64 = 0u64
+    // Skip a UTF-8 BOM when present.
+    if n >= 3u64 && data[0] == 0xEFu8 && data[1] == 0xBBu8 && data[2] == 0xBFu8 { i = 3u64 }
+    while i + 4u64 <= limit {
+        if data[i] == '<' && lower_ascii(data[i + 1u64]) == 's' && lower_ascii(data[i + 2u64]) == 'v'
+            && lower_ascii(data[i + 3u64]) == 'g'
+            && (i + 4u64 == n || std.text.is_ascii_space(data[i + 4u64]) || data[i + 4u64] == '>'
+                || data[i + 4u64] == '/')
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Sniff content first; fall back to the extension when the magic is unknown.
+pub fn Format.detect(path: str, data: [u8]) -> Format {
+    let s = Format.sniff(data)
+    if s != .Unknown { return s }
+    Format.from_path(path)
+}
+
+/// Extensions offered in the Open dialog (bare, without dots).
+pub fn open_extensions() -> Vec<str> {
+    let exts: Vec<str> = []
+    for e in ["png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "dib", "qoi", "ppm", "pgm", "pnm", "tga",
+        "tif", "tiff", "svg", "ico", "cur", "avif", "heic", "heif", "hif"] {
+        exts.push(e.clone())
+    }
+    exts
+}
+
+/// Extensions offered in the Save dialog (bare, without dots).
+pub fn save_extensions() -> Vec<str> {
+    let exts: Vec<str> = []
+    for e in ["png", "jpg", "jpeg", "webp", "bmp", "qoi", "ppm", "tga", "tif", "tiff"] {
+        exts.push(e.clone())
+    }
+    exts
+}
+
+/// Natural, case-insensitive filename order with a deterministic case-sensitive tiebreak:
+/// digit runs compare numerically, so `img2` sorts before `img10`.
+pub fn nat_cmp(a: str, b: str) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < na && j < nb {
+        let ca = a.byte(i)
+        let cb = b.byte(j)
+        if is_digit(ca) && is_digit(cb) {
+            while i < na && a.byte(i) == '0' { i += 1u64 }
+            while j < nb && b.byte(j) == '0' { j += 1u64 }
+            let di = i
+            while i < na && is_digit(a.byte(i)) { i += 1u64 }
+            let dj = j
+            while j < nb && is_digit(b.byte(j)) { j += 1u64 }
+            let li = i - di
+            let lj = j - dj
+            if li != lj { return if li < lj { -1i32 } else { 1i32 } }
+            let k: u64 = 0u64
+            while k < li {
+                let x = a.byte(di + k)
+                let y = b.byte(dj + k)
+                if x != y { return if x < y { -1i32 } else { 1i32 } }
+                k += 1u64
+            }
+            continue
+        }
+        let la = lower_ascii(ca)
+        let lb = lower_ascii(cb)
+        if la != lb { return if la < lb { -1i32 } else { 1i32 } }
+        i += 1u64
+        j += 1u64
+    }
+    if i < na { return 1i32 }
+    if j < nb { return -1i32 }
+    // Numerically equal names such as `a01` vs `a1`: fall back to exact bytes.
+    let m = if na < nb { na } else { nb }
+    let k: u64 = 0u64
+    while k < m {
+        let x = a.byte(k)
+        let y = b.byte(k)
+        if x != y { return if x < y { -1i32 } else { 1i32 } }
+        k += 1u64
+    }
+    if na == nb { 0i32 } else if na < nb { -1i32 } else { 1i32 }
+}
+
+pub fn nat_less(a: str, b: str) -> bool {
+    nat_cmp(a, b) < 0i32
+}

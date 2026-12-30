@@ -1,0 +1,409 @@
+namespace imgv_tests
+
+fn make_img(w: u32, h: u32, seed: u32) -> image.Image {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let px: Vec<u8> = std.Vec.zeroed_u8(n)
+    let dst: [u8] = std.Vec.view_of_mut(mut px)
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = ((i.to_u32() * 7u32 + seed) % 251u32).to_u8()
+        i += 1u64
+    }
+    image.Image { w, h, pixels: px }
+}
+
+fn px_at(img: image.Image, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let o = (y * img.w.to_u64() + x) * 4u64
+    (
+        std.Vec.byte(img.pixels, o),
+        std.Vec.byte(img.pixels, o + 1u64),
+        std.Vec.byte(img.pixels, o + 2u64),
+        std.Vec.byte(img.pixels, o + 3u64),
+    )
+}
+
+fn rot(img: image.Image, dir: imgv.Direction) -> image.Image {
+    imgv.rotate_rgba(img.w, img.h, std.Vec.view_of(img.pixels), dir)
+}
+
+fn flip(img: image.Image, axis: imgv.FlipAxis) -> image.Image {
+    imgv.flip_rgba(img.w, img.h, std.Vec.view_of(img.pixels), axis)
+}
+
+fn same_img(a: image.Image, b: image.Image) -> () {
+    assert a.w == b.w
+    assert a.h == b.h
+    let n = a.pixels.len()
+    assert n == b.pixels.len()
+    let i: u64 = 0u64
+    while i < n {
+        assert std.Vec.byte(a.pixels, i) == std.Vec.byte(b.pixels, i)
+        i += 1u64
+    }
+}
+
+fn two_by_three() -> image.Image {
+    // 2 wide x 3 tall: red channel 0..5 in row-major order, alpha 255.
+    let src: Vec<u8> = []
+    for v in 0u8..6u8 {
+        src.push(v)
+        src.push(0u8)
+        src.push(0u8)
+        src.push(255u8)
+    }
+    image.Image { w: 2u32, h: 3u32, pixels: src }
+}
+test "rotate clockwise maps corners and swaps dimensions" {
+    // 2 wide x 3 tall: values 0..5 in red channel.
+    let src: Vec<u8> = []
+    for v in 0u8..6u8 {
+        src.push(v)
+        src.push(0u8)
+        src.push(0u8)
+        src.push(255u8)
+    }
+    let img = image.Image { w: 2u32, h: 3u32, pixels: src }
+    let cw = rot(img, .Cw)
+    assert cw.w == 3u32
+    assert cw.h == 2u32
+    // Top row becomes right column, top-to-bottom.
+    assert px_at(cw, 0u64, 0u64).0 == 4u8
+    assert px_at(cw, 1u64, 0u64).0 == 2u8
+    assert px_at(cw, 2u64, 0u64).0 == 0u8
+    assert px_at(cw, 0u64, 1u64).0 == 5u8
+    assert px_at(cw, 1u64, 1u64).0 == 3u8
+    assert px_at(cw, 2u64, 1u64).0 == 1u8
+    // Alpha preserved.
+    assert px_at(cw, 2u64, 1u64).3 == 255u8
+}
+
+test "rotate counter-clockwise is the inverse" {
+    let img = make_img(5u32, 3u32, 11u32)
+    let ccw = rot(img, .Ccw)
+    assert ccw.w == 3u32
+    assert ccw.h == 5u32
+    // CCW then CW returns the original bytes.
+    let back = rot(ccw, .Cw)
+    assert back.w == 5u32
+    assert back.h == 3u32
+    let n = back.pixels.len()
+    let i: u64 = 0u64
+    while i < n {
+        assert std.Vec.byte(back.pixels, i) == std.Vec.byte(img.pixels, i)
+        i += 1u64
+    }
+}
+
+test "four clockwise rotations are identity" {
+    let img = make_img(7u32, 4u32, 3u32)
+    let a = rot(img, .Cw)
+    let b = rot(a, .Cw)
+    let c = rot(b, .Cw)
+    let d = rot(c, .Cw)
+    assert d.w == img.w
+    assert d.h == img.h
+    let n = d.pixels.len()
+    let i: u64 = 0u64
+    while i < n {
+        assert std.Vec.byte(d.pixels, i) == std.Vec.byte(img.pixels, i)
+        i += 1u64
+    }
+    // CW then CCW is identity as well.
+    let e = rot(rot(img, .Cw), .Ccw)
+    assert e.w == img.w && e.h == img.h
+    let k: u64 = 0u64
+    while k < n {
+        assert std.Vec.byte(e.pixels, k) == std.Vec.byte(img.pixels, k)
+        k += 1u64
+    }
+}
+
+test "flip horizontal mirrors a 2x3 image left to right" {
+    let img = two_by_three()
+    let out = flip(img, .Horizontal)
+    assert out.w == 2u32
+    assert out.h == 3u32
+    // Destination (x, y) <- source (1 - x, y): each row is reversed.
+    assert px_at(out, 0u64, 0u64).0 == 1u8
+    assert px_at(out, 1u64, 0u64).0 == 0u8
+    assert px_at(out, 0u64, 1u64).0 == 3u8
+    assert px_at(out, 1u64, 1u64).0 == 2u8
+    assert px_at(out, 0u64, 2u64).0 == 5u8
+    assert px_at(out, 1u64, 2u64).0 == 4u8
+    assert px_at(out, 0u64, 0u64).3 == 255u8
+}
+
+test "flip vertical mirrors a 2x3 image top to bottom" {
+    let img = two_by_three()
+    let out = flip(img, .Vertical)
+    assert out.w == 2u32
+    assert out.h == 3u32
+    // Destination (x, y) <- source (x, 2 - y): rows swap, columns stay.
+    assert px_at(out, 0u64, 0u64).0 == 4u8
+    assert px_at(out, 1u64, 0u64).0 == 5u8
+    assert px_at(out, 0u64, 1u64).0 == 2u8
+    assert px_at(out, 1u64, 1u64).0 == 3u8
+    assert px_at(out, 0u64, 2u64).0 == 0u8
+    assert px_at(out, 1u64, 2u64).0 == 1u8
+    assert px_at(out, 0u64, 0u64).3 == 255u8
+}
+
+test "flipping twice restores every byte for odd and even sizes" {
+    let odd_odd = make_img(5u32, 3u32, 11u32)
+    same_img(flip(flip(odd_odd, .Horizontal), .Horizontal), odd_odd)
+    same_img(flip(flip(odd_odd, .Vertical), .Vertical), odd_odd)
+    let even_even = make_img(4u32, 6u32, 23u32)
+    let fh = flip(even_even, .Horizontal)
+    assert fh.w == 4u32 && fh.h == 6u32
+    same_img(flip(fh, .Horizontal), even_even)
+    same_img(flip(flip(even_even, .Vertical), .Vertical), even_even)
+    let odd_even = make_img(7u32, 4u32, 5u32)
+    same_img(flip(flip(odd_even, .Horizontal), .Horizontal), odd_even)
+    same_img(flip(flip(odd_even, .Vertical), .Vertical), odd_even)
+    let even_odd = make_img(8u32, 5u32, 17u32)
+    same_img(flip(flip(even_odd, .Horizontal), .Horizontal), even_odd)
+    same_img(flip(flip(even_odd, .Vertical), .Vertical), even_odd)
+}
+
+test "rotating 180 equals flipping horizontally then vertically" {
+    let a = make_img(5u32, 3u32, 11u32)
+    let r180_a = rot(rot(a, .Cw), .Cw)
+    same_img(flip(flip(a, .Horizontal), .Vertical), r180_a)
+    same_img(flip(flip(a, .Vertical), .Horizontal), r180_a)
+    let b = make_img(4u32, 6u32, 23u32)
+    let r180_b = rot(rot(b, .Cw), .Cw)
+    same_img(flip(flip(b, .Horizontal), .Vertical), r180_b)
+}
+
+test "flip horizontal after clockwise rotation equals clockwise rotation after vertical flip" {
+    // flip_h(rot_cw(img)) == rot_cw(flip_v(img)) == rot_ccw(flip_h(img))
+    let img = make_img(5u32, 3u32, 29u32)
+    let lhs = flip(rot(img, .Cw), .Horizontal)
+    assert lhs.w == 3u32 && lhs.h == 5u32
+    same_img(lhs, rot(flip(img, .Vertical), .Cw))
+    same_img(lhs, rot(flip(img, .Horizontal), .Ccw))
+}
+
+test "clockwise rotation after horizontal flip equals counter-clockwise rotation after vertical flip" {
+    // rot_cw(flip_h(img)) == rot_ccw(flip_v(img)) == flip_v(rot_cw(img))
+    let img = make_img(7u32, 4u32, 3u32)
+    let lhs = rot(flip(img, .Horizontal), .Cw)
+    assert lhs.w == 4u32 && lhs.h == 7u32
+    same_img(lhs, rot(flip(img, .Vertical), .Ccw))
+    same_img(lhs, flip(rot(img, .Cw), .Vertical))
+}
+
+test "flip preserves alpha with its pixel" {
+    // 4 x 3 with a distinct RGBA tuple per pixel; the whole tuple must move together.
+    let w = 4u64
+    let h = 3u64
+    let px: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < w * h {
+        px.push((i * 10u64 + 1u64).to_u8())
+        px.push((i * 10u64 + 2u64).to_u8())
+        px.push((i * 10u64 + 3u64).to_u8())
+        px.push((i * 10u64 + 4u64).to_u8())
+        i += 1u64
+    }
+    let img = image.Image { w: 4u32, h: 3u32, pixels: px }
+    let fh = flip(img, .Horizontal)
+    let fv = flip(img, .Vertical)
+    assert fh.w == 4u32 && fh.h == 3u32
+    assert fv.w == 4u32 && fv.h == 3u32
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let orig = px_at(img, x, y)
+            let moved_h = px_at(fh, w - 1u64 - x, y)
+            let moved_v = px_at(fv, x, h - 1u64 - y)
+            assert moved_h == orig
+            assert moved_v == orig
+            assert moved_h.3 == orig.3
+            assert moved_v.3 == orig.3
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+test "flip guards zero dimensions and undersized buffers" {
+    let none: Vec<u8> = []
+    let zero_w = imgv.flip_rgba(0u32, 3u32, std.Vec.view_of(none), .Horizontal)
+    assert zero_w.w == 0u32 && zero_w.h == 3u32 && zero_w.pixels.len() == 0u64
+    let zero_h = imgv.flip_rgba(4u32, 0u32, std.Vec.view_of(none), .Vertical)
+    assert zero_h.w == 4u32 && zero_h.h == 0u32 && zero_h.pixels.len() == 0u64
+    // A 1 x 1 buffer is too small for a 3 x 2 request.
+    let small = make_img(1u32, 1u32, 7u32)
+    let short_h = imgv.flip_rgba(3u32, 2u32, std.Vec.view_of(small.pixels), .Horizontal)
+    assert short_h.w == 3u32 && short_h.h == 2u32 && short_h.pixels.len() == 0u64
+    let short_v = imgv.flip_rgba(3u32, 2u32, std.Vec.view_of(none), .Vertical)
+    assert short_v.w == 3u32 && short_v.h == 2u32 && short_v.pixels.len() == 0u64
+}
+
+fn orient_img(img: image.Image, o: imgv.Orient) -> image.Image {
+    imgv.transform_rgba(img.w, img.h, std.Vec.view_of(img.pixels), o)
+}
+
+fn orient_state(r: u8, fl: bool) -> imgv.Orient {
+    imgv.Orient { rot: r, flip: fl }
+}
+
+/// Reference definition: optional horizontal flip, then `r` clockwise quarter turns.
+fn sequential_orient(img: image.Image, r: u8, fl: bool) -> image.Image {
+    let cur = if fl { flip(img, .Horizontal) } else { img }
+    let out = cur
+    let k: u8 = 0u8
+    let n = r % 4u8
+    while k < n {
+        out = rot(out, .Cw)
+        k += 1u8
+    }
+    out
+}
+
+fn apply_pixel_op(img: image.Image, op: u8) -> image.Image {
+    if op == 0u8 { rot(img, .Cw) }
+    else if op == 1u8 { rot(img, .Ccw) }
+    else if op == 2u8 { flip(img, .Horizontal) }
+    else { flip(img, .Vertical) }
+}
+
+fn apply_orient_op(o: imgv.Orient, op: u8) -> imgv.Orient {
+    if op == 0u8 { imgv.Orient.rot_cw(o) }
+    else if op == 1u8 { imgv.Orient.rot_ccw(o) }
+    else if op == 2u8 { imgv.Orient.flip_h(o) }
+    else { imgv.Orient.flip_v(o) }
+}
+
+test "orient transform equals sequential flip and rotate for all eight states" {
+    let small = two_by_three()
+    let wide = make_img(5u32, 4u32, 41u32)
+    for r in 0u8..4u8 {
+        for f in 0u8..2u8 {
+            let fl = f == 1u8
+            let o = orient_state(r, fl)
+            let got_small = orient_img(small, o)
+            let d_small = imgv.Orient.dims(o, 2u32, 3u32)
+            assert got_small.w == d_small.0 && got_small.h == d_small.1
+            same_img(got_small, sequential_orient(small, r, fl))
+            let got_wide = orient_img(wide, o)
+            let d_wide = imgv.Orient.dims(o, 5u32, 4u32)
+            assert got_wide.w == d_wide.0 && got_wide.h == d_wide.1
+            same_img(got_wide, sequential_orient(wide, r, fl))
+        }
+    }
+    // Spot-check the 2x3 mapping directly: H then CW puts source (1, 2) at destination (0, 0)
+    // and source (0, 0) at destination (2, 1) (values 5 and 0 in the red channel).
+    let hcw = orient_img(small, orient_state(1u8, true))
+    assert hcw.w == 3u32 && hcw.h == 2u32
+    assert px_at(hcw, 0u64, 0u64).0 == 5u8
+    assert px_at(hcw, 2u64, 1u64).0 == 0u8
+}
+
+test "orient identity and involutions restore the original bytes" {
+    let small = two_by_three()
+    let wide = make_img(5u32, 4u32, 41u32)
+    let id = imgv.Orient.identity()
+    assert imgv.Orient.is_identity(id)
+    same_img(orient_img(small, id), small)
+    same_img(orient_img(wide, id), wide)
+    for r in 0u8..4u8 {
+        for f in 0u8..2u8 {
+            let fl = f == 1u8
+            let o = orient_state(r, fl)
+            // Every orientation has order dividing 4.
+            let a = orient_img(small, o)
+            let b = orient_img(a, o)
+            let c = orient_img(b, o)
+            let d = orient_img(c, o)
+            same_img(d, small)
+            // Flip-only and rot=2 states (with or without flip) are involutions.
+            if fl || r == 2u8 {
+                same_img(b, small)
+            }
+            let wa = orient_img(wide, o)
+            let wb = orient_img(wa, o)
+            let wc = orient_img(wb, o)
+            let wd = orient_img(wc, o)
+            same_img(wd, wide)
+            if fl || r == 2u8 {
+                same_img(wb, wide)
+            }
+        }
+    }
+}
+
+test "orient compose ops equal applying the pixel op after the transform" {
+    let small = two_by_three()
+    let wide = make_img(5u32, 4u32, 41u32)
+    for r in 0u8..4u8 {
+        for f in 0u8..2u8 {
+            let o = orient_state(r, f == 1u8)
+            for op in 0u8..4u8 {
+                // Direct pixel op on our transform vs. transform with the left-composed Orient.
+                let base_small = orient_img(small, o)
+                same_img(
+                    apply_pixel_op(base_small, op),
+                    orient_img(small, apply_orient_op(o, op)),
+                )
+                let base_wide = orient_img(wide, o)
+                same_img(
+                    apply_pixel_op(base_wide, op),
+                    orient_img(wide, apply_orient_op(o, op)),
+                )
+            }
+        }
+    }
+}
+
+test "orient dims and is_identity cover all states" {
+    let w = 5u32
+    let h = 4u32
+    assert imgv.Orient.is_identity(imgv.Orient.identity())
+    for r in 0u8..4u8 {
+        for f in 0u8..2u8 {
+            let fl = f == 1u8
+            let o = orient_state(r, fl)
+            let d = imgv.Orient.dims(o, w, h)
+            if r % 2u8 == 1u8 {
+                assert d.0 == h && d.1 == w
+            } else {
+                assert d.0 == w && d.1 == h
+            }
+            assert imgv.Orient.is_identity(o) == (r == 0u8 && !fl)
+        }
+    }
+    // Unreduced rotation counts behave modulo 4.
+    let four = orient_state(4u8, false)
+    assert imgv.Orient.is_identity(four)
+    let d4 = imgv.Orient.dims(four, w, h)
+    assert d4.0 == w && d4.1 == h
+    let five = orient_state(5u8, false)
+    assert !imgv.Orient.is_identity(five)
+    let d5 = imgv.Orient.dims(five, w, h)
+    assert d5.0 == h && d5.1 == w
+    // Compose wraps rot modulo 4.
+    let wrapped = imgv.Orient.rot_cw(orient_state(3u8, false))
+    assert imgv.Orient.is_identity(wrapped)
+}
+
+test "orient transform guards zero dimensions and undersized buffers" {
+    let none: Vec<u8> = []
+    let o = orient_state(1u8, true)
+    let zero_w = imgv.transform_rgba(0u32, 3u32, std.Vec.view_of(none), o)
+    assert zero_w.w == 0u32 && zero_w.h == 3u32 && zero_w.pixels.len() == 0u64
+    let zero_h = imgv.transform_rgba(4u32, 0u32, std.Vec.view_of(none), o)
+    assert zero_h.w == 4u32 && zero_h.h == 0u32 && zero_h.pixels.len() == 0u64
+    let empty = imgv.transform_rgba(3u32, 2u32, std.Vec.view_of(none), o)
+    assert empty.w == 3u32 && empty.h == 2u32 && empty.pixels.len() == 0u64
+    // A 1 x 1 buffer is too small for a 3 x 2 request.
+    let small = make_img(1u32, 1u32, 7u32)
+    let short = imgv.transform_rgba(3u32, 2u32, std.Vec.view_of(small.pixels), o)
+    assert short.w == 3u32 && short.h == 2u32 && short.pixels.len() == 0u64
+    // An exactly sized buffer still transforms.
+    let ok = make_img(3u32, 2u32, 9u32)
+    let exact = imgv.transform_rgba(3u32, 2u32, std.Vec.view_of(ok.pixels), o)
+    assert exact.w == 2u32 && exact.h == 3u32 && exact.pixels.len() == 24u64
+}

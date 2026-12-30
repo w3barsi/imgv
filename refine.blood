@@ -1,0 +1,137 @@
+/// Background detail-level decoding for large JPEGs: one pure decode entry point and the worker loop.
+namespace imgv
+
+/// One background detail-level request for a large JPEG.
+pub struct RefineReq {
+    path: str
+    /// JPEG DCT scale in [1, 2, 4, 8]: 1 = 1/8, 2 = 1/4, 4 = 1/2, 8 = full resolution.
+    scale: u32
+    /// Pending document transform relative to the file on disk (see transform.blood).
+    orient: Orient
+    /// Caller token, echoed unchanged into [[RefineRes]].
+    gen: u64
+}
+
+/// Result of one [[RefineReq]]; pixels are RGBA8 in document orientation (orient applied), row-major.
+pub struct RefineRes {
+    /// Empty when `ok == false`.
+    pixels: Vec<u8>
+    /// Source (unrotated) file dimensions; 0 on failure.
+    base_w: u32
+    base_h: u32
+    /// Output dimensions after orient; 0 on failure.
+    w: u32
+    h: u32
+    /// True when scale < 8 (downscaled proxy), false for full resolution or failure.
+    lod: bool
+    /// Echo of the request scale.
+    scale: u32
+    /// Echo of the request gen.
+    gen: u64
+    ok: bool
+}
+
+/// Failure result: empty pixels, zero dimensions, lod false, scale and gen echoed.
+fn refine_failed(scale: u32, gen: u64) -> RefineRes {
+    RefineRes {
+        pixels: [],
+        base_w: 0u32,
+        base_h: 0u32,
+        w: 0u32,
+        h: 0u32,
+        lod: false,
+        scale,
+        gen,
+        ok: false,
+    }
+}
+
+/// Reads `req.path`, decodes the JPEG at `req.scale`, applies `req.orient`. CMYK/YCCK JPEGs go
+/// through the color-managed WIC decode (embedded ICC -> sRGB, matching the load-time preview);
+/// other JPEGs use the native decoder. Never traps; any read/decode/validation failure returns a
+/// [[RefineRes]] with ok = false (pixels empty, w/h/base 0, scale and gen echoed, lod false).
+pub fn decode_refine(move req: RefineReq) -> RefineRes needs { std.sys.Fs, Wic } {
+    let scale = req.scale
+    let gen = req.gen
+    if !(scale == 1u32 || scale == 2u32 || scale == 4u32 || scale == 8u32) {
+        return refine_failed(scale, gen)
+    }
+    let raw = try { std.sys.Fs.read(req.path)? }
+    let bytes = match raw {
+        .Ok(b) => b
+        .Err(_) => return refine_failed(scale, gen),
+    }
+    if bytes.len() > MAX_FILE_BYTES { return refine_failed(scale, gen) }
+    let data: [u8] = std.Vec.view_of(bytes)
+    let caps = image.Caps { max_pixels: MAX_PIXELS, max_chunks: 4096u64 }
+    let probe = try { image.inspect(data, caps)? }
+    let header = match probe {
+        .Ok(h) => h
+        .Err(_) => return refine_failed(scale, gen),
+    }
+    let base_w = header.w
+    let base_h = header.h
+    if base_w == 0u32 || base_h == 0u32 { return refine_failed(scale, gen) }
+    if base_w.to_u64() * base_h.to_u64() > MAX_PIXELS { return refine_failed(scale, gen) }
+    let (expect_w, expect_h) = jpeg_scaled_dims(base_w, base_h, scale)
+    let dec_result: Result<image.Image, LoadError> = if jpeg_is_cmyk(data) {
+        let tw = if scale == 8u32 { 0u32 } else { expect_w }
+        let th = if scale == 8u32 { 0u32 } else { expect_h }
+        let picked: Option<image.Image> = .None
+        match wic_decode_cmyk(data, tw, th) {
+            .Ok(i) => { if i.w == expect_w && i.h == expect_h { picked = .Some(i) } }
+            .Err(_) => {}
+        }
+        // WIC unavailable, rejected the file, or chose a different size: keep the native path.
+        match picked {
+            .Some(i) => .Ok(i),
+            .None => decode_jpeg_scaled_native(data, scale),
+        }
+    } else {
+        decode_jpeg_scaled_native(data, scale)
+    }
+    let dec = match dec_result {
+        .Ok(i) => i,
+        .Err(_) => return refine_failed(scale, gen),
+    }
+    if dec.w != expect_w || dec.h != expect_h { return refine_failed(scale, gen) }
+    let img = if Orient.is_identity(req.orient) {
+        dec
+    } else {
+        transform_rgba(dec.w, dec.h, std.Vec.view_of(dec.pixels), req.orient)
+    }
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() == 0u64 { return refine_failed(scale, gen) }
+    let need = img.w.to_u64() * img.h.to_u64() * 4u64
+    if img.pixels.len() != need { return refine_failed(scale, gen) }
+    RefineRes {
+        pixels: img.pixels,
+        base_w,
+        base_h,
+        w: img.w,
+        h: img.h,
+        lod: scale < 8u32,
+        scale,
+        gen,
+        ok: true,
+    }
+}
+
+/// Worker loop: receives requests from `req_ch` until it is closed, sending one [[RefineRes]] per
+/// request on `res_ch`. Returns 0 when the request channel closes (recv error) or a result send
+/// fails because `res_ch` is closed. Callable inside `fork { ... }`: uses only the shareable
+/// [[std.sys.Fs]] and [[Wic]] services (stateless WIC calls), pure CPU decoders and the two channels.
+pub fn refine_worker(req_ch: std.sync.Channel<RefineReq>, res_ch: std.sync.Channel<RefineRes>) -> u32 needs { std.sys.Fs, Wic } {
+    loop {
+        let got = try { req_ch.recv()? }
+        let req = match got {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        let res = decode_refine(move req)
+        match res_ch.send(res) {
+            .Ok(_) => {}
+            .Err(_) => break,
+        }
+    }
+    0u32
+}
