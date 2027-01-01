@@ -4,7 +4,7 @@
 namespace imgv
 
 /// Single source of truth for the app version. Must match package.blood's `version`.
-pub const APP_VERSION: str = "0.1.0"
+pub const APP_VERSION: str = "0.1.1"
 pub const REPO_OWNER: str = "w3barsi"
 pub const REPO_NAME: str = "imgv"
 

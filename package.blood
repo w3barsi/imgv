@@ -1,6 +1,6 @@
 Package {
     name: "imgv"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "imgv.main"
     windows: Windows { icon: "win/imgv.ico" }
     deps: [
