@@ -3,65 +3,66 @@ namespace imgv
 
 /// Glyph drawn by `icon_button`.
 @derive(Eq, Show, Copy)
-pub enum ToolIcon { RotateCw, RotateCcw, FlipHorizontal, FlipVertical }
+pub enum ToolIcon { RotateCw, RotateCcw, FlipHorizontal, FlipVertical, ZoomOut, ZoomIn }
 
-// 32 x 28 pt button box and glyph geometry, in canvas-local points (origin top-left, y down).
-priv const ICON_W: f32 = 32.0
-priv const ICON_H: f32 = 28.0
-priv const ICON_CX: f32 = 16.0
-priv const ICON_CY: f32 = 14.0
+// 32 x 32 pt square button with 4 pt padding around a 24 x 24 Lucide viewBox glyph.
+priv const ICON_SIZE: f32 = 32.0
+priv const ICON_PAD: f32 = 4.0
+priv const GLYPH_SIZE: f32 = 24.0
 priv const ICON_STROKE: f32 = 2.0
 priv const PI: f32 = 3.1415927
-// Rotate glyph: 270-degree arc of radius 8.5 with a filled arrowhead at its end.
-priv const ROT_RADIUS: f32 = 8.5
-priv const ARROW_LEN: f32 = 4.8
-priv const ARROW_BACK: f32 = 1.0
-priv const ARROW_HALF: f32 = 3.6
-// Flip glyphs: Lucide "carets-to-axis-dashed-horizontal" and "-vertical" in a 24x24 viewBox,
-// drawn 1:1 and centred in the 32x28 box. The vertical-axis glyph is the horizontal-axis glyph
-// rotated 90 degrees counter-clockwise.
-priv const FLIP_VIEW: f32 = 24.0
-priv const FLIP_OFF_X: f32 = 4.0
-priv const FLIP_OFF_Y: f32 = 2.0
+priv const GLYPH_CX: f32 = 12.0
+priv const GLYPH_CY: f32 = 12.0
+// Rotate glyphs: Lucide "rotate-cw" and "rotate-ccw" (the ccw glyph's second arc has radius 9.75
+// and centre just below the main circle's centre).
+priv const ROT_RADIUS: f32 = 9.0
+priv const ROT_JOIN_RADIUS: f32 = 9.75
+priv const ROT_JOIN_CX: f32 = 12.036678
+priv const ROT_JOIN_CY: f32 = 12.749931
+priv const ROT_JOIN_A0: f32 = 4.7086271
+priv const ROT_JOIN_A1: f32 = 3.9439080
+// Flip glyphs: Lucide "carets-to-axis-dashed-horizontal" and "-vertical"; the vertical-axis glyph
+// is the horizontal-axis glyph rotated 90 degrees counter-clockwise.
 priv const FLIP_ARC_R: f32 = 1.0
 priv const FLIP_ROT: f32 = PI * 0.5
 
-/// Filled arrowhead `(tip, base_a, base_b)` at the end of the rotate arc in the 32x28 box.
-/// Clockwise (`ccw == false`) sweeps the arc clockwise on screen (angles grow with y down) and
-/// ends upper-left with the tip pointing up-right; counter-clockwise is its horizontal mirror.
-priv fn rotary_arrow(ccw: bool) -> (ui.canvas.Pt, ui.canvas.Pt, ui.canvas.Pt) {
-    let a_end: f32 = if ccw { -PI / 6.0 } else { PI * 7.0 / 6.0 }
-    let dir: f32 = if ccw { -1.0 } else { 1.0 }
-    let ca = std.f32.cos(a_end)
-    let sa = std.f32.sin(a_end)
-    let px = ICON_CX + ROT_RADIUS * ca
-    let py = ICON_CY + ROT_RADIUS * sa
-    let tx = -dir * sa
-    let ty = dir * ca
-    let tip = ui.canvas.Pt.new(px + tx * ARROW_LEN, py + ty * ARROW_LEN)
-    let bx = px - tx * ARROW_BACK
-    let by = py - ty * ARROW_BACK
-    let a = ui.canvas.Pt.new(bx + ca * ARROW_HALF, by + sa * ARROW_HALF)
-    let b = ui.canvas.Pt.new(bx - ca * ARROW_HALF, by - sa * ARROW_HALF)
-    (tip, a, b)
+/// Lucide "rotate-cw" (clockwise) or "rotate-ccw" (counter-clockwise) glyph.
+priv fn paint_rotate(mut c: ui.canvas.Ctx, ccw: bool, st: ui.canvas.StrokeStyle) {
+    let center = ui.canvas.Pt.new(GLYPH_CX, GLYPH_CY)
+    if ccw {
+        c.arc(center, ROT_RADIUS, PI, -PI * 0.5, st)
+        c.arc(
+            ui.canvas.Pt.new(ROT_JOIN_CX, ROT_JOIN_CY),
+            ROT_JOIN_RADIUS,
+            ROT_JOIN_A0,
+            ROT_JOIN_A1,
+            st,
+        )
+        c.line(ui.canvas.Pt.new(5.26, 5.74), ui.canvas.Pt.new(3.0, 8.0), st)
+        c.line(ui.canvas.Pt.new(3.0, 3.0), ui.canvas.Pt.new(3.0, 8.0), st)
+        c.line(ui.canvas.Pt.new(3.0, 8.0), ui.canvas.Pt.new(8.0, 8.0), st)
+    } else {
+        c.arc(center, ROT_RADIUS, 0.0, PI * 1.5, st)
+        c.cubic_bezier(
+            ui.canvas.Pt.new(12.0, 3.0),
+            ui.canvas.Pt.new(14.52, 3.0),
+            ui.canvas.Pt.new(16.93, 4.0),
+            ui.canvas.Pt.new(18.74, 5.74),
+            st,
+        )
+        c.line(ui.canvas.Pt.new(18.74, 5.74), ui.canvas.Pt.new(21.0, 8.0), st)
+        c.line(ui.canvas.Pt.new(21.0, 3.0), ui.canvas.Pt.new(21.0, 8.0), st)
+        c.line(ui.canvas.Pt.new(21.0, 8.0), ui.canvas.Pt.new(16.0, 8.0), st)
+    }
 }
 
-priv fn paint_rotary(mut c: ui.canvas.Ctx, ccw: bool, st: ui.canvas.StrokeStyle) {
-    let center = ui.canvas.Pt.new(ICON_CX, ICON_CY)
-    let a0: f32 = if ccw { PI * 4.0 / 3.0 } else { -PI / 3.0 }
-    let a1: f32 = if ccw { -PI / 6.0 } else { PI * 7.0 / 6.0 }
-    c.arc(center, ROT_RADIUS, a0, a1, st)
-    let (tip, a, b) = rotary_arrow(ccw)
-    c.tri_solid(tip, a, b, st.ink, 0u32)
-}
-
-/// Maps a point from the 24x24 glyph viewBox into the 32x28 canvas, optionally mirroring across
-/// the horizontal axis (y = 12) and/or rotating 90 degrees counter-clockwise for the vertical axis.
+/// Maps a point from the 24x24 glyph viewBox, optionally mirroring across the horizontal axis
+/// (y = 12) and/or rotating 90 degrees counter-clockwise for the vertical axis.
 priv fn flip_pt(x: f32, y: f32, vertical: bool, mirrored: bool) -> ui.canvas.Pt {
-    let my: f32 = if mirrored { FLIP_VIEW - y } else { y }
+    let my: f32 = if mirrored { GLYPH_SIZE - y } else { y }
     let px: f32 = if vertical { my } else { x }
-    let py: f32 = if vertical { FLIP_VIEW - x } else { my }
-    ui.canvas.Pt.new(px + FLIP_OFF_X, py + FLIP_OFF_Y)
+    let py: f32 = if vertical { GLYPH_SIZE - x } else { my }
+    ui.canvas.Pt.new(px, py)
 }
 
 priv fn flip_line(
@@ -121,29 +122,40 @@ priv fn paint_flip(mut c: ui.canvas.Ctx, vertical: bool, st: ui.canvas.StrokeSty
     paint_flip_caret(mut c, vertical, true, st)
 }
 
-/// Paints `icon` into a 32x28 canvas box in `ink`: one arc plus a filled arrowhead for the
-/// rotate glyphs, or 16 stroke-only segments for the flip glyphs (inside the 256-stroke and
+/// Lucide "minus" (zoom out) or "plus" (zoom in) glyph: one bar, plus a vertical bar for plus.
+priv fn paint_zoom(mut c: ui.canvas.Ctx, plus: bool, st: ui.canvas.StrokeStyle) {
+    c.line(ui.canvas.Pt.new(5.0, 12.0), ui.canvas.Pt.new(19.0, 12.0), st)
+    if plus {
+        c.line(ui.canvas.Pt.new(12.0, 5.0), ui.canvas.Pt.new(12.0, 19.0), st)
+    }
+}
+
+/// Paints `icon` into a 24x24 canvas box in `ink`: five stroke-only segments for each rotate
+/// glyph, 16 for each flip glyph, or one/two for zoom out/in (inside the 256-stroke and
 /// 128-triangle budgets of one canvas).
 priv fn paint_icon(mut c: ui.canvas.Ctx, icon: ToolIcon, ink: ui.Color) {
     let st = ui.canvas.StrokeStyle { width: ICON_STROKE, ink, caps: ui.CAP_ROUND }
     match icon {
-        ToolIcon.RotateCw => paint_rotary(mut c, false, st)
-        ToolIcon.RotateCcw => paint_rotary(mut c, true, st)
+        ToolIcon.RotateCw => paint_rotate(mut c, false, st)
+        ToolIcon.RotateCcw => paint_rotate(mut c, true, st)
         ToolIcon.FlipHorizontal => paint_flip(mut c, false, st)
         ToolIcon.FlipVertical => paint_flip(mut c, true, st)
+        ToolIcon.ZoomOut => paint_zoom(mut c, false, st)
+        ToolIcon.ZoomIn => paint_zoom(mut c, true, st)
     }
 }
 
-/// Fixed-size (32 wide x 28 tall pt) clickable toolbar icon button.
+/// Fixed-size 32 x 32 pt square clickable toolbar icon button, with 4 pt padding around its
+/// 24 x 24 glyph canvas.
 ///
 /// `style` carries the resting fill, hover/pressed fills, border, and corner radius exactly as for
-/// `View.button_styled`; any `pad` on it is overridden to zero so the 32x28 glyph fills the button,
-/// and the button's own id becomes the keyboard focus-ring anchor. The glyph is painted in `ink`
-/// on a decorative `View.canvas_static`. Because a canvas leaf is a `Spacer` node, which neither
-/// paints a background quad nor takes hover/pressed fills, the styled clickable control is a
-/// zero-pad 32x28 column wrapping the canvas: it gets the hover/pressed fill, a Button
-/// accessibility role, `label` as its accessible name, and Enter activation (Space is bound
-/// app-wide to Next in imgv, so it navigates rather than activating a focused button).
+/// `View.button_styled`; any `pad` on it is overridden to the 4 pt icon inset, and the button's own
+/// id becomes the keyboard focus-ring anchor. The glyph is painted in `ink` on a decorative
+/// `View.canvas_static`. Because a canvas leaf is a `Spacer` node, which neither paints a
+/// background quad nor takes hover/pressed fills, the styled clickable control is a 32x32 column
+/// wrapping the canvas: it gets the hover/pressed fill, a Button accessibility role, `label` as
+/// its accessible name, and Enter activation (Space is bound app-wide to Next in imgv, so it
+/// navigates rather than activating a focused button).
 pub fn icon_button<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -158,15 +170,15 @@ pub fn icon_button<Msg>(
     let st = v.style(ui.Style { focus_for: id, ..base })
     let b = ui.Box {
         style: st
-        w: .Fixed { pt: ICON_W }
-        h: .Fixed { pt: ICON_H }
+        w: .Fixed { pt: ICON_SIZE }
+        h: .Fixed { pt: ICON_SIZE }
         gap: 0.0
-        pad: ui.Insets.zero()
+        pad: ui.Insets.xy(ICON_PAD, ICON_PAD)
         align: .Center
         justify: .Center
     }
     v.col(key, b) { mut cv =>
-        cv.canvas_static("glyph", ui.Size { w: ICON_W, h: ICON_H }, |mut c| paint_icon(mut c, icon, ink))
+        cv.canvas_static("glyph", ui.Size { w: GLYPH_SIZE, h: GLYPH_SIZE }, |mut c| paint_icon(mut c, icon, ink))
         cv.decorative()
     }
     v.on_click(move msg)

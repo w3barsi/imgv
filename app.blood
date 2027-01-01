@@ -1257,9 +1257,9 @@ fn draw_footer(s: State, theme: ui.Theme, mut v: ui.View<Msg>) {
             gap: 6.0,
             pad: right_pad,
         }) { mut v =>
-            v.button_styled("ft-zout", "-", btn, Msg.ZoomOut)
+            icon_button(mut v, "ft-zout", "Zoom out", .ZoomOut, btn, theme.text, Msg.ZoomOut)
             v.text("ft-zoom", zoom_label(s), zoom_st)
-            v.button_styled("ft-zin", "+", btn, Msg.ZoomIn)
+            icon_button(mut v, "ft-zin", "Zoom in", .ZoomIn, btn, theme.text, Msg.ZoomIn)
         }
     }
 }

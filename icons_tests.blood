@@ -1,7 +1,7 @@
 namespace imgv
 
 @derive(Eq, Show, Copy)
-priv enum IconTestMsg { RotateCw, RotateCcw, FlipH, FlipV }
+priv enum IconTestMsg { RotateCw, RotateCcw, FlipH, FlipV, ZoomOut, ZoomIn }
 
 @derive(Copy)
 priv struct IconTestApp {
@@ -16,7 +16,7 @@ priv fn near(a: f32, b: f32) -> bool {
 
 priv fn test_btn_style(mut v: ui.View<IconTestMsg>) -> ui.StyleId {
     // Deliberately shaped like app.blood's toolbar `btn` style (pad 10/5 included): the button
-    // must override the padding so the 32x28 glyph fills the 32x28 box.
+    // must override the padding with its own square inset for the 24x24 glyph canvas.
     v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x20242cu32, 1.0))
         hover_bg: .Some(ui.Color.from_rgb(0x30363fu32, 1.0))
@@ -32,11 +32,13 @@ priv fn icon_test_draw(_s: IconTestApp, mut v: ui.View<IconTestMsg>) {
     let btn = test_btn_style(mut v)
     let ink = ui.Color.from_rgb(0xf4f4f5u32, 1.0)
     let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x18181bu32, 1.0)) })
-    v.row("bar", ui.Box { style: bar, w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 28.0 }, gap: 6.0 }) { mut cv =>
+    v.row("bar", ui.Box { style: bar, w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 32.0 }, gap: 6.0 }) { mut cv =>
         icon_button(mut cv, "rotcw", "Rotate clockwise", .RotateCw, btn, ink, IconTestMsg.RotateCw)
         icon_button(mut cv, "rotccw", "Rotate counterclockwise", .RotateCcw, btn, ink, IconTestMsg.RotateCcw)
         icon_button(mut cv, "fliph", "Flip horizontally", .FlipHorizontal, btn, ink, IconTestMsg.FlipH)
         icon_button(mut cv, "flipv", "Flip vertically", .FlipVertical, btn, ink, IconTestMsg.FlipV)
+        icon_button(mut cv, "zout", "Zoom out", .ZoomOut, btn, ink, IconTestMsg.ZoomOut)
+        icon_button(mut cv, "zin", "Zoom in", .ZoomIn, btn, ink, IconTestMsg.ZoomIn)
     }
 }
 
@@ -47,16 +49,16 @@ priv fn icon_test_on(mut s: IconTestApp, move msg: IconTestMsg, move cmds: ui.Cm
 }
 
 priv fn test_ctx() -> ui.canvas.Ctx {
-    ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 32.0, 28.0), 0u64)
+    ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 24.0, 24.0), 0u64)
 }
 
-test "paint_icon emits rotate strokes and arrowheads or stroke-only Lucide flip glyphs" {
+test "paint_icon emits stroke-only Lucide rotate, flip and zoom glyphs" {
     let ink = ui.Color.from_rgb(0xffffffffu32, 1.0)
     for icon in [ToolIcon.RotateCw, ToolIcon.RotateCcw] {
         let c = test_ctx()
         paint_icon(mut c, icon, ink)
-        assert ui.canvas.Ctx.len(c) == 1u64
-        assert ui.canvas.Ctx.tri_len(c) == 1u64
+        assert ui.canvas.Ctx.len(c) == 5u64
+        assert ui.canvas.Ctx.tri_len(c) == 0u64
         assert ui.canvas.Ctx.dropped(c) == 0u64
     }
     for icon in [ToolIcon.FlipHorizontal, ToolIcon.FlipVertical] {
@@ -66,23 +68,14 @@ test "paint_icon emits rotate strokes and arrowheads or stroke-only Lucide flip 
         assert ui.canvas.Ctx.tri_len(c) == 0u64
         assert ui.canvas.Ctx.dropped(c) == 0u64
     }
-}
-
-test "rotate arrowheads mirror horizontally and stay inside the 32x28 box" {
-    let (cw_tip, cw_a, cw_b) = rotary_arrow(false)
-    let (ccw_tip, ccw_a, ccw_b) = rotary_arrow(true)
-    // Mirror symmetry about the vertical center line x = 16.
-    assert near(cw_tip.x + ccw_tip.x, 32.0) && near(cw_tip.y, ccw_tip.y)
-    assert near(cw_a.x + ccw_a.x, 32.0) && near(cw_a.y, ccw_a.y)
-    assert near(cw_b.x + ccw_b.x, 32.0) && near(cw_b.y, ccw_b.y)
-    // Clockwise ends upper-left (210 degrees) and points up-right; counter-clockwise is mirrored.
-    let end_x: f32 = ICON_CX + ROT_RADIUS * std.f32.cos(PI * 7.0 / 6.0)
-    let end_y: f32 = ICON_CY + ROT_RADIUS * std.f32.sin(PI * 7.0 / 6.0)
-    assert cw_tip.x > end_x && cw_tip.y < end_y
-    assert ccw_tip.x < 32.0 - end_x && ccw_tip.y < end_y
-    for p in [cw_tip, cw_a, cw_b, ccw_tip, ccw_a, ccw_b] {
-        assert p.x > 1.0 && p.x < 31.0 && p.y > 1.0 && p.y < 27.0
-    }
+    let out_c = test_ctx()
+    paint_icon(mut out_c, .ZoomOut, ink)
+    assert ui.canvas.Ctx.len(out_c) == 1u64
+    assert ui.canvas.Ctx.tri_len(out_c) == 0u64 && ui.canvas.Ctx.dropped(out_c) == 0u64
+    let in_c = test_ctx()
+    paint_icon(mut in_c, .ZoomIn, ink)
+    assert ui.canvas.Ctx.len(in_c) == 2u64
+    assert ui.canvas.Ctx.tri_len(in_c) == 0u64 && ui.canvas.Ctx.dropped(in_c) == 0u64
 }
 
 priv fn sem_label_is(w: ui.Scene<IconTestMsg>, sem: ui.engine.Sem, want: str) -> bool {
@@ -98,8 +91,9 @@ priv fn sem_label_is(w: ui.Scene<IconTestMsg>, sem: ui.engine.Sem, want: str) ->
 priv fn button_ok(w: ui.Scene<IconTestMsg>, id: ui.Id, label: str) -> bool {
     let .Some(r) = w.rect_of(id) else { return false }
     let .Some(g) = w.rect_of(id.child("glyph")) else { return false }
-    if !near(r.w, 32.0) || !near(r.h, 28.0) { return false }
-    if !near(g.x, r.x) || !near(g.y, r.y) || !near(g.w, 32.0) || !near(g.h, 28.0) { return false }
+    if !near(r.w, ICON_SIZE) || !near(r.h, ICON_SIZE) { return false }
+    if !near(g.x, r.x + ICON_PAD) || !near(g.y, r.y + ICON_PAD)
+        || !near(g.w, GLYPH_SIZE) || !near(g.h, GLYPH_SIZE) { return false }
     let .Some(sem) = ui.engine.Access.node(w.a11y, id) else { return false }
     if !(sem.role == .Button) { return false }
     sem_label_is(w, sem, label)
@@ -131,7 +125,7 @@ priv fn quad_fill_is(win: ui.Window, w: ui.Scene<IconTestMsg>, id: ui.Id, want: 
     false
 }
 
-test "icon_button lays out four 32x28 styled buttons with canvas glyphs, labels, hover/press fills and click routing" {
+test "icon_button lays out six padded 32x32 styled buttons with canvas glyphs, labels, hover/press fills and click routing" {
     let app = IconTestApp {}
     let w = ui.Scene.open<IconTestMsg>(64, 250.0, 48.0)
     let sh = ui.FakeShell {}
@@ -143,78 +137,113 @@ test "icon_button lays out four 32x28 styled buttons with canvas glyphs, labels,
     let id_ccw = bar.child("rotccw")
     let id_h = bar.child("fliph")
     let id_v = bar.child("flipv")
+    let id_zout = bar.child("zout")
+    let id_zin = bar.child("zin")
     assert button_ok(w, id_cw, "Rotate clockwise")
     assert button_ok(w, id_ccw, "Rotate counterclockwise")
     assert button_ok(w, id_h, "Flip horizontally")
     assert button_ok(w, id_v, "Flip vertically")
+    assert button_ok(w, id_zout, "Zoom out")
+    assert button_ok(w, id_zin, "Zoom in")
 
-    // Four canvas boxes: 1 + 1 + 16 + 16 strokes; only the rotate arrowheads are triangles.
+    // Six canvas boxes: 5 + 5 + 16 + 16 + 1 + 2 strokes; all stroke-only, no triangles.
     let strokes = w.slab.v.decl.strokes
     let tris = w.slab.v.decl.tris
-    assert w.slab.v.decl.canvases.len() == 4u64
-    assert strokes.len() == 34u64 && tris.len() == 2u64
-    for si in 0..34u64 {
+    assert w.slab.v.decl.canvases.len() == 6u64
+    assert strokes.len() == 45u64 && tris.len() == 0u64
+    for si in 0..45u64 {
         let m = std.simd.u32x4.to_array(strokes[si].meta)
         assert m[2u64] == ui.CAP_ROUND
         assert near(std.simd.f32x4.to_array(strokes[si].end_w)[2u64], 1.0)
-        let is_arc: bool = si < 2u64
-            || (si >= 6u64 && si <= 16u64 && (si % 2u64) == 0u64)
-            || (si >= 22u64 && si <= 32u64 && (si % 2u64) == 0u64)
-        let kind: u32 = if is_arc { ui.engine.STROKE_ARC } else { ui.engine.STROKE_LINE }
-        assert m[3u64] == kind
+        let want: u32 = if si == 1u64 {
+            ui.engine.STROKE_BEZIER
+        } else if si == 0u64 || si == 5u64 || si == 6u64
+            || (si >= 14u64 && si <= 24u64 && (si % 2u64) == 0u64)
+            || (si >= 30u64 && si <= 40u64 && (si % 2u64) == 0u64) {
+            ui.engine.STROKE_ARC
+        } else {
+            ui.engine.STROKE_LINE
+        }
+        assert m[3u64] == want
     }
-    // CW arc: 270 degrees clockwise from -60 deg to 210 deg; CCW is the mirrored sweep.
-    let a0 = std.simd.f32x4.to_array(strokes[0u64].ctrl)
-    let e0 = std.simd.f32x4.to_array(strokes[0u64].end_w)
-    assert near(a0[0u64], 16.0) && near(a0[1u64], 14.0) && near(a0[2u64], -PI / 3.0) && near(a0[3u64], PI * 7.0 / 6.0)
-    assert near(e0[0u64], ROT_RADIUS)
-    let a1 = std.simd.f32x4.to_array(strokes[1u64].ctrl)
-    assert near(a1[0u64], 16.0) && near(a1[1u64], 14.0) && near(a1[2u64], PI * 4.0 / 3.0) && near(a1[3u64], -PI / 6.0)
+    // Rotate clockwise: radius-9 main arc, cubic join, line to the arrow and both arrow bars.
+    let ca = std.simd.f32x4.to_array(strokes[0u64].ctrl)
+    let cae = std.simd.f32x4.to_array(strokes[0u64].end_w)
+    assert near(ca[0u64], 12.0) && near(ca[1u64], 12.0) && near(ca[2u64], 0.0) && near(ca[3u64], PI * 1.5)
+    assert near(cae[0u64], ROT_RADIUS)
+    let cb = std.simd.f32x4.to_array(strokes[1u64].ctrl)
+    let cbe = std.simd.f32x4.to_array(strokes[1u64].end_w)
+    assert near(cb[0u64], 12.0) && near(cb[1u64], 3.0)
+    assert near(cb[2u64], 15.9025) && near(cb[3u64], 3.065)
+    assert near(cbe[0u64], 18.74) && near(cbe[1u64], 5.74)
+    let cl = std.simd.f32x4.to_array(strokes[2u64].ctrl)
+    let cle = std.simd.f32x4.to_array(strokes[2u64].end_w)
+    assert near(cl[0u64], 18.74) && near(cl[1u64], 5.74) && near(cle[0u64], 21.0) && near(cle[1u64], 8.0)
+    let cv = std.simd.f32x4.to_array(strokes[3u64].ctrl)
+    let cve = std.simd.f32x4.to_array(strokes[3u64].end_w)
+    assert near(cv[0u64], 21.0) && near(cv[1u64], 3.0) && near(cve[0u64], 21.0) && near(cve[1u64], 8.0)
+    let ch = std.simd.f32x4.to_array(strokes[4u64].ctrl)
+    let che = std.simd.f32x4.to_array(strokes[4u64].end_w)
+    assert near(ch[0u64], 21.0) && near(ch[1u64], 8.0) && near(che[0u64], 16.0) && near(che[1u64], 8.0)
+    // Rotate counter-clockwise: mirrored main arc, radius-9.75 join arc, then the arrow bars.
+    let da = std.simd.f32x4.to_array(strokes[5u64].ctrl)
+    let dae = std.simd.f32x4.to_array(strokes[5u64].end_w)
+    assert near(da[0u64], 12.0) && near(da[1u64], 12.0) && near(da[2u64], PI) && near(da[3u64], -PI * 0.5)
+    assert near(dae[0u64], ROT_RADIUS)
+    let db = std.simd.f32x4.to_array(strokes[6u64].ctrl)
+    let dbe = std.simd.f32x4.to_array(strokes[6u64].end_w)
+    assert near(db[0u64], ROT_JOIN_CX) && near(db[1u64], ROT_JOIN_CY)
+    assert near(db[2u64], ROT_JOIN_A0) && near(db[3u64], ROT_JOIN_A1)
+    assert near(dbe[0u64], ROT_JOIN_RADIUS)
+    let dl = std.simd.f32x4.to_array(strokes[7u64].ctrl)
+    let dle = std.simd.f32x4.to_array(strokes[7u64].end_w)
+    assert near(dl[0u64], 5.26) && near(dl[1u64], 5.74) && near(dle[0u64], 3.0) && near(dle[1u64], 8.0)
+    let dv = std.simd.f32x4.to_array(strokes[8u64].ctrl)
+    let dve = std.simd.f32x4.to_array(strokes[8u64].end_w)
+    assert near(dv[0u64], 3.0) && near(dv[1u64], 3.0) && near(dve[0u64], 3.0) && near(dve[1u64], 8.0)
+    let dh = std.simd.f32x4.to_array(strokes[9u64].ctrl)
+    let dhe = std.simd.f32x4.to_array(strokes[9u64].end_w)
+    assert near(dh[0u64], 3.0) && near(dh[1u64], 8.0) && near(dhe[0u64], 8.0) && near(dhe[1u64], 8.0)
     // Flip horizontal (horizontal-axis Lucide glyph): four dashes, top and bottom caret outlines.
-    let d0 = std.simd.f32x4.to_array(strokes[2u64].ctrl)
-    let d0e = std.simd.f32x4.to_array(strokes[2u64].end_w)
-    assert near(d0[0u64], 14.0) && near(d0[1u64], 14.0) && near(d0e[0u64], 12.0) && near(d0e[1u64], 14.0)
-    let d1 = std.simd.f32x4.to_array(strokes[3u64].ctrl)
-    let d1e = std.simd.f32x4.to_array(strokes[3u64].end_w)
-    assert near(d1[0u64], 20.0) && near(d1[1u64], 14.0) && near(d1e[0u64], 18.0) && near(d1e[1u64], 14.0)
-    let d3 = std.simd.f32x4.to_array(strokes[5u64].ctrl)
-    let d3e = std.simd.f32x4.to_array(strokes[5u64].end_w)
-    assert near(d3[0u64], 8.0) && near(d3[1u64], 14.0) && near(d3e[0u64], 6.0) && near(d3e[1u64], 14.0)
-    let fa = std.simd.f32x4.to_array(strokes[6u64].ctrl)
-    let fae = std.simd.f32x4.to_array(strokes[6u64].end_w)
-    assert near(fa[0u64], 12.0) && near(fa[1u64], 5.0)
+    let d0 = std.simd.f32x4.to_array(strokes[10u64].ctrl)
+    let d0e = std.simd.f32x4.to_array(strokes[10u64].end_w)
+    assert near(d0[0u64], 10.0) && near(d0[1u64], 12.0) && near(d0e[0u64], 8.0) && near(d0e[1u64], 12.0)
+    let d1 = std.simd.f32x4.to_array(strokes[11u64].ctrl)
+    let d1e = std.simd.f32x4.to_array(strokes[11u64].end_w)
+    assert near(d1[0u64], 16.0) && near(d1[1u64], 12.0) && near(d1e[0u64], 14.0) && near(d1e[1u64], 12.0)
+    let d3 = std.simd.f32x4.to_array(strokes[13u64].ctrl)
+    let d3e = std.simd.f32x4.to_array(strokes[13u64].end_w)
+    assert near(d3[0u64], 4.0) && near(d3[1u64], 12.0) && near(d3e[0u64], 2.0) && near(d3e[1u64], 12.0)
+    let fa = std.simd.f32x4.to_array(strokes[14u64].ctrl)
+    let fae = std.simd.f32x4.to_array(strokes[14u64].end_w)
+    assert near(fa[0u64], 8.0) && near(fa[1u64], 3.0)
     assert near(fa[2u64], 2.3491225) && near(fa[3u64], 4.712389)
     assert near(fae[0u64], 1.0)
-    let fl = std.simd.f32x4.to_array(strokes[7u64].ctrl)
-    let fle = std.simd.f32x4.to_array(strokes[7u64].end_w)
-    assert near(fl[0u64], 12.0) && near(fl[1u64], 4.0) && near(fle[0u64], 20.0) && near(fle[1u64], 4.0)
-    let fbm = std.simd.f32x4.to_array(strokes[12u64].ctrl)
-    assert near(fbm[0u64], 12.0) && near(fbm[1u64], 23.0)
+    let fl = std.simd.f32x4.to_array(strokes[15u64].ctrl)
+    let fle = std.simd.f32x4.to_array(strokes[15u64].end_w)
+    assert near(fl[0u64], 8.0) && near(fl[1u64], 2.0) && near(fle[0u64], 16.0) && near(fle[1u64], 2.0)
+    let fbm = std.simd.f32x4.to_array(strokes[20u64].ctrl)
+    assert near(fbm[0u64], 8.0) && near(fbm[1u64], 21.0)
     assert near(fbm[2u64], -2.3491225) && near(fbm[3u64], -4.712389)
     // Flip vertical (vertical-axis Lucide glyph): the same outline rotated 90 degrees CCW.
-    let vd = std.simd.f32x4.to_array(strokes[18u64].ctrl)
-    let vde = std.simd.f32x4.to_array(strokes[18u64].end_w)
-    assert near(vd[0u64], 16.0) && near(vd[1u64], 16.0) && near(vde[0u64], 16.0) && near(vde[1u64], 18.0)
-    let va = std.simd.f32x4.to_array(strokes[22u64].ctrl)
-    let vae = std.simd.f32x4.to_array(strokes[22u64].end_w)
-    assert near(va[0u64], 7.0) && near(va[1u64], 18.0)
+    let vd = std.simd.f32x4.to_array(strokes[26u64].ctrl)
+    let vde = std.simd.f32x4.to_array(strokes[26u64].end_w)
+    assert near(vd[0u64], 12.0) && near(vd[1u64], 14.0) && near(vde[0u64], 12.0) && near(vde[1u64], 16.0)
+    let va = std.simd.f32x4.to_array(strokes[30u64].ctrl)
+    let vae = std.simd.f32x4.to_array(strokes[30u64].end_w)
+    assert near(va[0u64], 3.0) && near(va[1u64], 16.0)
     assert near(va[2u64], 0.7783261) && near(va[3u64], PI)
     assert near(vae[0u64], 1.0)
-    // Triangles: only the two rotate arrowheads.
-    let (cw_tip, cw_a, cw_b) = rotary_arrow(false)
-    let (ccw_tip, ccw_a, ccw_b) = rotary_arrow(true)
-    let t0a = std.simd.f32x2.to_array(tris[0u64].tri.a)
-    let t0b = std.simd.f32x2.to_array(tris[0u64].tri.b)
-    let t0c = std.simd.f32x2.to_array(tris[0u64].tri.c)
-    assert near(t0a[0u64], cw_tip.x) && near(t0a[1u64], cw_tip.y)
-    assert near(t0b[0u64], cw_a.x) && near(t0b[1u64], cw_a.y)
-    assert near(t0c[0u64], cw_b.x) && near(t0c[1u64], cw_b.y)
-    let t1a = std.simd.f32x2.to_array(tris[1u64].tri.a)
-    let t1b = std.simd.f32x2.to_array(tris[1u64].tri.b)
-    let t1c = std.simd.f32x2.to_array(tris[1u64].tri.c)
-    assert near(t1a[0u64], ccw_tip.x) && near(t1a[1u64], ccw_tip.y)
-    assert near(t1b[0u64], ccw_a.x) && near(t1b[1u64], ccw_a.y)
-    assert near(t1c[0u64], ccw_b.x) && near(t1c[1u64], ccw_b.y)
+    // Zoom out: one horizontal bar; zoom in adds the vertical bar.
+    let zo = std.simd.f32x4.to_array(strokes[42u64].ctrl)
+    let zoe = std.simd.f32x4.to_array(strokes[42u64].end_w)
+    assert near(zo[0u64], 5.0) && near(zo[1u64], 12.0) && near(zoe[0u64], 19.0) && near(zoe[1u64], 12.0)
+    let zh = std.simd.f32x4.to_array(strokes[43u64].ctrl)
+    let zhe = std.simd.f32x4.to_array(strokes[43u64].end_w)
+    assert near(zh[0u64], 5.0) && near(zh[1u64], 12.0) && near(zhe[0u64], 19.0) && near(zhe[1u64], 12.0)
+    let zv = std.simd.f32x4.to_array(strokes[44u64].ctrl)
+    let zve = std.simd.f32x4.to_array(strokes[44u64].end_w)
+    assert near(zv[0u64], 12.0) && near(zv[1u64], 5.0) && near(zve[0u64], 12.0) && near(zve[1u64], 19.0)
 
     // Style: the container owns the caller's bg / hover_bg / pressed_bg / border / radius.
     let .Some(cix) = w.slab.shown.find(id_cw) else { assert false; return }
@@ -257,6 +286,14 @@ test "icon_button lays out four 32x28 styled buttons with canvas glyphs, labels,
     click_icon(mut w, mut app, x4, y4)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
     assert app.clicks == 4u64 && app.last == .Some(IconTestMsg.FlipV)
+    let (x5, y5) = btn_center(w, id_zout)
+    click_icon(mut w, mut app, x5, y5)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert app.clicks == 5u64 && app.last == .Some(IconTestMsg.ZoomOut)
+    let (x6, y6) = btn_center(w, id_zin)
+    click_icon(mut w, mut app, x6, y6)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
+    assert app.clicks == 6u64 && app.last == .Some(IconTestMsg.ZoomIn)
 
     // Programmatic focus + activation (keyboard Enter/Space path) also dispatches.
     w.input_with(mut app, .Focus { id: id_h }, icon_test_draw, icon_test_on)
@@ -266,7 +303,7 @@ test "icon_button lays out four 32x28 styled buttons with canvas glyphs, labels,
     assert (w.slab.shown.state[hix] & ui.engine.FOCUS) != 0u8
     w.input_with(mut app, .Activate { id: id_h }, icon_test_draw, icon_test_on)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, icon_test_draw)
-    assert app.clicks == 5u64 && app.last == .Some(IconTestMsg.FlipH)
+    assert app.clicks == 7u64 && app.last == .Some(IconTestMsg.FlipH)
 
     // Encoded frame (headless Window backend): the button's own quad paints bg, hover_bg,
     // pressed_bg and the keyboard-focused pressed_bg. A bare canvas node would encode no quad.
