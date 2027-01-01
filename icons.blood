@@ -17,11 +17,14 @@ priv const ROT_RADIUS: f32 = 8.5
 priv const ARROW_LEN: f32 = 4.8
 priv const ARROW_BACK: f32 = 1.0
 priv const ARROW_HALF: f32 = 3.6
-// Flip glyph: mirror bar plus a filled triangle on one side and an outlined one on the other.
-priv const FLIP_BAR_HALF: f32 = 10.0
-priv const FLIP_APEX: f32 = 11.0
-priv const FLIP_BASE: f32 = 3.5
-priv const FLIP_HALF: f32 = 6.5
+// Flip glyphs: Lucide "carets-to-axis-dashed-horizontal" and "-vertical" in a 24x24 viewBox,
+// drawn 1:1 and centred in the 32x28 box. The vertical-axis glyph is the horizontal-axis glyph
+// rotated 90 degrees counter-clockwise.
+priv const FLIP_VIEW: f32 = 24.0
+priv const FLIP_OFF_X: f32 = 4.0
+priv const FLIP_OFF_Y: f32 = 2.0
+priv const FLIP_ARC_R: f32 = 1.0
+priv const FLIP_ROT: f32 = PI * 0.5
 
 /// Filled arrowhead `(tip, base_a, base_b)` at the end of the rotate arc in the 32x28 box.
 /// Clockwise (`ccw == false`) sweeps the arc clockwise on screen (angles grow with y down) and
@@ -52,45 +55,82 @@ priv fn paint_rotary(mut c: ui.canvas.Ctx, ccw: bool, st: ui.canvas.StrokeStyle)
     c.tri_solid(tip, a, b, st.ink, 0u32)
 }
 
-priv fn paint_flip(mut c: ui.canvas.Ctx, horizontal: bool, ink: ui.Color, st: ui.canvas.StrokeStyle) {
-    if horizontal {
-        // Left/right mirror: vertical center bar, filled left triangle, outlined right triangle.
-        c.line(ui.canvas.Pt.new(ICON_CX, ICON_CY - FLIP_BAR_HALF), ui.canvas.Pt.new(ICON_CX, ICON_CY + FLIP_BAR_HALF), st)
-        let apex = ui.canvas.Pt.new(ICON_CX - FLIP_APEX, ICON_CY)
-        let b0 = ui.canvas.Pt.new(ICON_CX - FLIP_BASE, ICON_CY - FLIP_HALF)
-        let b1 = ui.canvas.Pt.new(ICON_CX - FLIP_BASE, ICON_CY + FLIP_HALF)
-        c.tri_solid(apex, b0, b1, ink, 0u32)
-        let ra = ui.canvas.Pt.new(ICON_CX + FLIP_APEX, ICON_CY)
-        let rb0 = ui.canvas.Pt.new(ICON_CX + FLIP_BASE, ICON_CY - FLIP_HALF)
-        let rb1 = ui.canvas.Pt.new(ICON_CX + FLIP_BASE, ICON_CY + FLIP_HALF)
-        c.line(rb0, ra, st)
-        c.line(ra, rb1, st)
-        c.line(rb1, rb0, st)
-    } else {
-        // Top/bottom mirror: horizontal center bar, filled top triangle, outlined bottom triangle.
-        c.line(ui.canvas.Pt.new(ICON_CX - FLIP_BAR_HALF, ICON_CY), ui.canvas.Pt.new(ICON_CX + FLIP_BAR_HALF, ICON_CY), st)
-        let apex = ui.canvas.Pt.new(ICON_CX, ICON_CY - FLIP_APEX)
-        let b0 = ui.canvas.Pt.new(ICON_CX - FLIP_HALF, ICON_CY - FLIP_BASE)
-        let b1 = ui.canvas.Pt.new(ICON_CX + FLIP_HALF, ICON_CY - FLIP_BASE)
-        c.tri_solid(apex, b0, b1, ink, 0u32)
-        let ba = ui.canvas.Pt.new(ICON_CX, ICON_CY + FLIP_APEX)
-        let bb0 = ui.canvas.Pt.new(ICON_CX - FLIP_HALF, ICON_CY + FLIP_BASE)
-        let bb1 = ui.canvas.Pt.new(ICON_CX + FLIP_HALF, ICON_CY + FLIP_BASE)
-        c.line(bb0, ba, st)
-        c.line(ba, bb1, st)
-        c.line(bb1, bb0, st)
-    }
+/// Maps a point from the 24x24 glyph viewBox into the 32x28 canvas, optionally mirroring across
+/// the horizontal axis (y = 12) and/or rotating 90 degrees counter-clockwise for the vertical axis.
+priv fn flip_pt(x: f32, y: f32, vertical: bool, mirrored: bool) -> ui.canvas.Pt {
+    let my: f32 = if mirrored { FLIP_VIEW - y } else { y }
+    let px: f32 = if vertical { my } else { x }
+    let py: f32 = if vertical { FLIP_VIEW - x } else { my }
+    ui.canvas.Pt.new(px + FLIP_OFF_X, py + FLIP_OFF_Y)
 }
 
-/// Paints `icon` into a 32x28 canvas box in `ink`: one arc stroke or four line strokes, plus one
-/// filled triangle (well inside the 256-stroke / 128-triangle budget of one canvas).
+priv fn flip_line(
+    mut c: ui.canvas.Ctx,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    vertical: bool,
+    mirrored: bool,
+    st: ui.canvas.StrokeStyle,
+) {
+    c.line(
+        flip_pt(x0, y0, vertical, mirrored),
+        flip_pt(x1, y1, vertical, mirrored),
+        st,
+    )
+}
+
+priv fn flip_arc(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    a0: f32,
+    a1: f32,
+    vertical: bool,
+    mirrored: bool,
+    st: ui.canvas.StrokeStyle,
+) {
+    let center = flip_pt(cx, cy, vertical, mirrored)
+    let s0: f32 = if mirrored { -a0 } else { a0 }
+    let s1: f32 = if mirrored { -a1 } else { a1 }
+    let r0: f32 = if vertical { s0 - FLIP_ROT } else { s0 }
+    let r1: f32 = if vertical { s1 - FLIP_ROT } else { s1 }
+    c.arc(center, FLIP_ARC_R, r0, r1, st)
+}
+
+/// One caret outline: rounded top-left and top-right corners, rounded tip, and three straight
+/// edges between them. `mirrored` folds it across y = 12 to make the opposite-axis caret.
+priv fn paint_flip_caret(mut c: ui.canvas.Ctx, vertical: bool, mirrored: bool, st: ui.canvas.StrokeStyle) {
+    flip_arc(mut c, 8.0, 3.0, 2.3491225, 4.712389, vertical, mirrored, st)
+    flip_line(mut c, 8.0, 2.0, 16.0, 2.0, vertical, mirrored, st)
+    flip_arc(mut c, 16.0, 3.0, -1.5707963, 0.7917585, vertical, mirrored, st)
+    flip_line(mut c, 16.703, 3.712, 12.712, 7.702, vertical, mirrored, st)
+    flip_arc(mut c, 12.0, 7.0, 0.7783261, 2.3625548, vertical, mirrored, st)
+    flip_line(mut c, 11.288, 7.703, 7.298, 3.712, vertical, mirrored, st)
+}
+
+/// Lucide "carets-to-axis-dashed" flip glyph: four dashes for a horizontal or vertical axis and
+/// two outlined carets pointing toward it.
+priv fn paint_flip(mut c: ui.canvas.Ctx, vertical: bool, st: ui.canvas.StrokeStyle) {
+    flip_line(mut c, 10.0, 12.0, 8.0, 12.0, vertical, false, st)
+    flip_line(mut c, 16.0, 12.0, 14.0, 12.0, vertical, false, st)
+    flip_line(mut c, 22.0, 12.0, 20.0, 12.0, vertical, false, st)
+    flip_line(mut c, 4.0, 12.0, 2.0, 12.0, vertical, false, st)
+    paint_flip_caret(mut c, vertical, false, st)
+    paint_flip_caret(mut c, vertical, true, st)
+}
+
+/// Paints `icon` into a 32x28 canvas box in `ink`: one arc plus a filled arrowhead for the
+/// rotate glyphs, or 16 stroke-only segments for the flip glyphs (inside the 256-stroke and
+/// 128-triangle budgets of one canvas).
 priv fn paint_icon(mut c: ui.canvas.Ctx, icon: ToolIcon, ink: ui.Color) {
     let st = ui.canvas.StrokeStyle { width: ICON_STROKE, ink, caps: ui.CAP_ROUND }
     match icon {
         ToolIcon.RotateCw => paint_rotary(mut c, false, st)
         ToolIcon.RotateCcw => paint_rotary(mut c, true, st)
-        ToolIcon.FlipHorizontal => paint_flip(mut c, true, ink, st)
-        ToolIcon.FlipVertical => paint_flip(mut c, false, ink, st)
+        ToolIcon.FlipHorizontal => paint_flip(mut c, false, st)
+        ToolIcon.FlipVertical => paint_flip(mut c, true, st)
     }
 }
 
