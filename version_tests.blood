@@ -1,0 +1,803 @@
+namespace imgv_tests
+
+// --- Test helpers ---------------------------------------------------------------------------
+
+priv fn vt_json(body: str) -> Option<imgv.UpdateInfo> {
+    let bytes: [u8] = body
+    imgv.release_from_json(bytes)
+}
+
+priv fn vt_info(body: str) -> imgv.UpdateInfo {
+    match vt_json(body) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            imgv.UpdateInfo {
+                version: "",
+                tag: "",
+                asset_url: "",
+                sha256: "",
+                checksum_url: "",
+                size: 0u64,
+                page_url: "",
+            }
+        }
+    }
+}
+
+priv fn vt_release_digest(tag: str, digest_value: str) -> str {
+    let parts: Vec<str> = [
+        r#"{"tag_name":""#,
+        tag.clone(),
+        r#"","html_url":"https://github.com/w3barsi/imgv/releases/tag/v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","size":1024"#,
+    ]
+    if !digest_value.is_empty() {
+        parts.push(r#","digest":"#)
+        parts.push(digest_value.clone())
+    }
+    parts.push("}]}")
+    std.text.join(parts, "")
+}
+
+priv fn vt_release_checksum(tag: str, checksum_url: str) -> str {
+    let parts: Vec<str> = [
+        r#"{"tag_name":""#,
+        tag.clone(),
+        r#"","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe"},{"name":"imgv.exe.sha256","browser_download_url":""#,
+        checksum_url.clone(),
+        r#""}]}"#,
+    ]
+    std.text.join(parts, "")
+}
+
+priv fn vt_release_url(url: str, digest_value: str) -> str {
+    let parts: Vec<str> = [
+        r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":""#,
+        url.clone(),
+        r#"","digest":"#,
+        digest_value.clone(),
+        "}]}",
+    ]
+    std.text.join(parts, "")
+}
+
+priv fn vt_release_size(size_text: str, digest_value: str) -> str {
+    let parts: Vec<str> = [
+        r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","size":"#,
+        size_text.clone(),
+        r#","digest":"#,
+        digest_value.clone(),
+        "}]}",
+    ]
+    std.text.join(parts, "")
+}
+
+priv fn vt_tokens_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn vt_package_version(text: str) -> Option<str> {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with("version:") {
+            let rest = t[8u64..t.len()].trim()
+            if rest.len() >= 2u64 && rest.byte(0u64) == 34u8 && rest.byte(rest.len() - 1u64) == 34u8 {
+                return .Some(rest[1u64..rest.len() - 1u64].clone())
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+// --- Version constants and package version --------------------------------------------------
+
+test "version constants and package version agree" {
+    assert !imgv.APP_VERSION.is_empty()
+    assert imgv.REPO_OWNER == "w3barsi"
+    assert imgv.REPO_NAME == "imgv"
+    assert imgv.MAX_UPDATE_BYTES == 20u64 * 1024u64 * 1024u64
+    assert imgv.MAX_RELEASE_RESPONSE_BYTES == 1024u64 * 1024u64
+    assert imgv.MAX_CHECKSUM_RESPONSE_BYTES == 4096u64
+    assert imgv.UPDATE_POLL_NS == 50_000_000u64
+    assert imgv.UPDATE_ASSET_NAME == "imgv.exe"
+    assert imgv.CHECKSUM_ASSET_NAME == "imgv.exe.sha256"
+    assert imgv.semver_parse(imgv.APP_VERSION) is .Some(_)
+}
+
+test "package.blood version matches APP_VERSION" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("package.blood")?
+        let version = match vt_package_version(text) {
+            .Some(v) => v,
+            .None => {
+                assert false
+                ""
+            }
+        }
+        assert version == imgv.APP_VERSION
+    }
+}
+
+// --- SemVer ---------------------------------------------------------------------------------
+
+test "semver parse accepts strict core versions" {
+    assert imgv.semver_parse("0.0.0") == .Some(imgv.SemVer { major: 0u64, minor: 0u64, patch: 0u64 })
+    assert imgv.semver_parse("0.1.0") == .Some(imgv.SemVer { major: 0u64, minor: 1u64, patch: 0u64 })
+    assert imgv.semver_parse("1.2.3") == .Some(imgv.SemVer { major: 1u64, minor: 2u64, patch: 3u64 })
+    assert imgv.semver_parse("10.20.30") == .Some(imgv.SemVer { major: 10u64, minor: 20u64, patch: 30u64 })
+    assert imgv.semver_parse("18446744073709551615.0.0") == .Some(imgv.SemVer { major: std.u64.MAX, minor: 0u64, patch: 0u64 })
+}
+
+test "semver parse rejects everything not strict core" {
+    let bad = [
+        "",
+        "v0.1.0",
+        "0.1",
+        "0.1.0.0",
+        "0..1",
+        ".0.1.0",
+        "0.1.0.",
+        "0.1.0-rc.1",
+        "0.1.0+build",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.3 ",
+        " 1.2.3",
+        "1.2.-3",
+        "1.2.x",
+        "a.b.c",
+        "18446744073709551616.0.0",
+        "0.18446744073709551616.0",
+        "0.0.18446744073709551616",
+        "+1.2.3",
+    ]
+    for v in bad {
+        assert imgv.semver_parse(v) is .None
+    }
+}
+
+test "semver newer compares numerically and safely" {
+    assert imgv.semver_newer("0.1.0", "0.1.1")
+    assert imgv.semver_newer("0.1.0", "0.2.0")
+    assert imgv.semver_newer("0.1.9", "0.2.0")
+    assert imgv.semver_newer("0.9.9", "1.0.0")
+    assert imgv.semver_newer("1.2.3", "1.10.0")
+    assert imgv.semver_newer("0.1.0", "v0.2.0")
+    assert imgv.semver_newer("v0.1.0", "v0.2.0")
+    assert imgv.semver_newer("v0.1.0", "0.1.1")
+    assert !imgv.semver_newer("0.1.0", "0.1.0")
+    assert !imgv.semver_newer("0.2.0", "0.1.9")
+    assert !imgv.semver_newer("1.0.0", "0.9.9")
+    assert !imgv.semver_newer("0.1.0", "v0.1.0")
+    assert !imgv.semver_newer("not-a-version", "1.0.0")
+    assert !imgv.semver_newer("0.1.0", "not-a-version")
+    assert !imgv.semver_newer("0.1.0", "v0.2.0-rc.1")
+    assert !imgv.semver_newer("0.1.0", "18446744073709551616.0.0")
+    assert imgv.semver_newer("0.1.0", "18446744073709551615.0.0")
+    assert !imgv.semver_newer("18446744073709551615.0.0", "0.1.0")
+}
+
+// --- SHA-256 and checksum file parsing ------------------------------------------------------
+
+test "sha256 validation and normalization" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let mixed = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789ABCDEF"
+    let short = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+    let long = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+    let nonhex = "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert imgv.is_valid_sha256(lower)
+    assert imgv.is_valid_sha256(mixed)
+    assert !imgv.is_valid_sha256(short)
+    assert !imgv.is_valid_sha256(long)
+    assert !imgv.is_valid_sha256(nonhex)
+    assert !imgv.is_valid_sha256("")
+    assert imgv.normalize_sha256(lower) == .Some(lower.clone())
+    assert imgv.normalize_sha256(mixed) == .Some(lower.clone())
+    assert imgv.normalize_sha256(short) is .None
+    assert imgv.normalize_sha256(nonhex) is .None
+}
+
+test "checksum file parsing accepts sha256sum variants" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let mixed = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789ABCDEF"
+    assert imgv.parse_checksum_file("${lower}  imgv.exe\n") == .Some(lower.clone())
+    assert imgv.parse_checksum_file("${mixed} *imgv.exe\r\n") == .Some(lower.clone())
+    assert imgv.parse_checksum_file("  \r\n\t${lower}\timgv.exe  \r\n") == .Some(lower.clone())
+    assert imgv.parse_checksum_file(lower) == .Some(lower.clone())
+    assert imgv.parse_checksum_file("${lower}\t*imgv.exe") == .Some(lower.clone())
+}
+
+test "checksum file parsing rejects malformed content" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let short = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+    let long = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"
+    let nonhex = "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bad = [
+        "",
+        "   \r\n\t",
+        short,
+        long,
+        nonhex,
+        "${lower}  other.exe",
+        "${lower} imgv.exe extra",
+        "${lower}imgv.exe",
+        "${lower}  IMGV.EXE",
+        "sha256:${lower}  imgv.exe",
+        "imgv.exe  ${lower}",
+        "${lower}\n\nimgv.exe\nextra",
+    ]
+    for b in bad {
+        assert imgv.parse_checksum_file(b) is .None
+    }
+}
+
+test "checksum bytes parsing validates UTF-8" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let valid = "${lower}  imgv.exe\r\n"
+    let vb: [u8] = valid
+    assert imgv.parse_checksum_bytes(vb) == .Some(lower.clone())
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8]
+    assert imgv.parse_checksum_bytes(bad_utf8) is .None
+    let empty: Vec<u8> = []
+    assert imgv.parse_checksum_bytes(empty) is .None
+}
+
+// --- URL policy -----------------------------------------------------------------------------
+
+test "asset and checksum URL policy" {
+    let good = [
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256",
+        "https://GitHub.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://GITHUB.COM/w3barsi/imgv/releases/download/v0.2.0/imgv%2Eexe",
+    ]
+    for u in good {
+        assert imgv.is_valid_asset_url(u)
+        assert imgv.is_valid_checksum_url(u)
+    }
+    let bad = [
+        "",
+        "http://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "HTTPS://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://github.com:443/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://user@github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://github.com.evil.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://www.github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://api.github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe?x=1",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe#frag",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0\\..\\imgv.exe",
+        "https://github.com/W3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://github.com/w3barsi/IMGV/releases/download/v0.2.0/imgv.exe",
+        "https://github.com/w3barsi/other/releases/download/v0.2.0/imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/tag/v0.2.0/imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/",
+        "https://github.com/w3barsi/imgv/releases/download/../imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/../imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/%2e%2e/imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/%2E%2E/imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/./imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download//imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/%zz/imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe ",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgvé.exe",
+        "https://release-assets.githubusercontent.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+    ]
+    for u in bad {
+        assert !imgv.is_valid_asset_url(u)
+        assert !imgv.is_valid_checksum_url(u)
+    }
+}
+
+test "page URL policy" {
+    let good = [
+        "https://github.com/w3barsi/imgv/releases/tag/v0.2.0",
+        "https://GitHub.com/w3barsi/imgv/releases/tag/v0.2.0",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+    ]
+    for u in good {
+        assert imgv.is_valid_page_url(u)
+    }
+    let bad = [
+        "",
+        "http://github.com/w3barsi/imgv/releases/tag/v0.2.0",
+        "https://github.com/w3barsi/imgv/releases/",
+        "https://github.com/w3barsi/imgv/releases/tag/v0.2.0/",
+        "https://github.com/w3barsi/imgv/releases",
+        "https://github.com/w3barsi/imgv/",
+        "https://github.com/w3barsi/imgv/issues/1",
+        "https://github.com/w3barsi/other/releases/tag/v0.2.0",
+        "https://example.com/w3barsi/imgv/releases/tag/v0.2.0",
+        "https://user@github.com/w3barsi/imgv/releases/tag/v0.2.0",
+        "https://github.com:443/w3barsi/imgv/releases/tag/v0.2.0",
+        "https://github.com/w3barsi/imgv/releases/tag/v0.2.0?x=1",
+        "https://github.com/w3barsi/imgv/releases/tag/v0.2.0#notes",
+        "https://github.com/w3barsi/imgv/releases/tag/../x",
+        "https://github.com/w3barsi/imgv/releases/tag/v0.2.0/..",
+        "https://github.com/w3barsi/imgv/releases/tag/%2e%2e",
+        "https://github.com/w3barsi/imgv/releases/tag/v0.2.0%zz",
+        "https://objects.githubusercontent.com/w3barsi/imgv/releases/tag/v0.2.0",
+    ]
+    for u in bad {
+        assert !imgv.is_valid_page_url(u)
+    }
+}
+
+// --- Release JSON parsing -------------------------------------------------------------------
+
+test "release JSON with valid API digest" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let body = vt_release_digest("v0.2.0", "\"sha256:${lower}\"")
+    let info = vt_info(body)
+    assert info.version == "0.2.0"
+    assert info.tag == "v0.2.0"
+    assert info.asset_url == "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe"
+    assert info.sha256 == lower
+    assert info.checksum_url == ""
+    assert info.size == 1024u64
+    assert info.page_url == "https://github.com/w3barsi/imgv/releases/tag/v0.2.0"
+}
+
+test "release JSON normalizes uppercase digest hex" {
+    let mixed = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789ABCDEF"
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let body = vt_release_digest("v0.2.0", "\"sha256:${mixed}\"")
+    let info = vt_info(body)
+    assert info.sha256 == lower
+    assert info.checksum_url == ""
+}
+
+test "release JSON prefers digest over checksum asset" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let body = r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},{"name":"imgv.exe.sha256","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256"}]}"#
+    let info = vt_info(body)
+    assert info.sha256 == lower
+    assert info.checksum_url == ""
+}
+
+test "release JSON without digest requires checksum asset" {
+    let body = vt_release_checksum("v0.2.0", "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256")
+    let info = vt_info(body)
+    assert info.version == "0.2.0"
+    assert info.tag == "v0.2.0"
+    assert info.sha256 == ""
+    assert info.checksum_url == "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256"
+    assert info.size == 0u64
+    assert info.page_url == ""
+}
+
+test "release JSON with null digest uses checksum fallback" {
+    let body = r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":null},{"name":"imgv.exe.sha256","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256"}]}"#
+    let info = vt_info(body)
+    assert info.sha256 == ""
+    assert info.checksum_url == "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256"
+}
+
+test "release JSON rejects malformed digest without fallback" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bad_digest_values = [
+        "",
+        "\"sha256:short\"",
+        "\"sha256:${lower}0\"",
+        "\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\"",
+        "\"sha256:g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"",
+        "\"SHA256:${lower}\"",
+        "\"md5:${lower}\"",
+        "\"${lower}\"",
+        "\"\"",
+        "123",
+        "true",
+        "{}",
+        "[]",
+    ]
+    for d in bad_digest_values {
+        assert vt_json(vt_release_digest("v0.2.0", d)) is .None
+    }
+    // Malformed digest present must not fall back to imgv.exe.sha256.
+    let body = r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:bad"},{"name":"imgv.exe.sha256","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256"}]}"#
+    assert vt_json(body) is .None
+    let body2 = r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":123},{"name":"imgv.exe.sha256","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256"}]}"#
+    assert vt_json(body2) is .None
+}
+
+test "release JSON rejects missing or invalid checksum asset when digest absent" {
+    let body_missing = r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe"}]}"#
+    assert vt_json(body_missing) is .None
+    let empty_assets = r#"{"tag_name":"v0.2.0","assets":[]}"#
+    assert vt_json(empty_assets) is .None
+    let missing_assets = r#"{"tag_name":"v0.2.0"}"#
+    assert vt_json(missing_assets) is .None
+    assert vt_json(vt_release_checksum("v0.2.0", "http://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256")) is .None
+    assert vt_json(vt_release_checksum("v0.2.0", "https://example.com/imgv.exe.sha256")) is .None
+    assert vt_json(vt_release_checksum("v0.2.0", "https://github.com/w3barsi/imgv/releases/download/../imgv.exe.sha256")) is .None
+    let wrong_name = r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe"},{"name":"imgv.exe.sha256.txt","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256.txt"}]}"#
+    assert vt_json(wrong_name) is .None
+}
+
+test "release JSON size cap" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let digest = "\"sha256:${lower}\""
+    let at_cap = vt_info(vt_release_size("20971520", digest))
+    assert at_cap.size == 20971520u64
+    assert vt_json(vt_release_size("20971521", digest)) is .None
+    assert vt_json(vt_release_size("99999999999999999999999", digest)) is .None
+    assert vt_json(vt_release_size("-1", digest)) is .None
+    assert vt_json(vt_release_size("\"big\"", digest)) is .None
+    // size absent -> size 0, accepted
+    let no_size = r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+    assert vt_info(no_size).size == 0u64
+}
+
+test "release JSON strict tag and version gating" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let digest = "\"sha256:${lower}\""
+    let bad_tags = [
+        "0.2.0",
+        "v0.1.1-rc.1",
+        "v0.1.1+build",
+        "v0.1",
+        "v0.1.1.0",
+        "vv0.1.1",
+        "v01.1.1",
+        "v1.01.1",
+        "v1.1.01",
+        "v1.1.x",
+        "v1.1.1 ",
+        " v1.1.1",
+        "v18446744073709551616.0.0",
+    ]
+    for t in bad_tags {
+        assert vt_json(vt_release_digest(t, digest)) is .None
+    }
+    // older or equal
+    assert vt_json(vt_release_digest("v0.0.9", digest)) is .None
+    let current_tag = std.text.concat("v", imgv.APP_VERSION)
+    assert vt_json(vt_release_digest(current_tag, digest)) is .None
+    // strictly newer
+    assert vt_info(vt_release_digest("v99.0.0", digest)).version == "99.0.0"
+    assert vt_info(vt_release_digest("v1.0.0", digest)).tag == "v1.0.0"
+    assert vt_info(vt_release_digest("v18446744073709551615.0.0", digest)).version == "18446744073709551615.0.0"
+    // JSON prerelease/draft flags are rejected even with a newer tag
+    let pre = r#"{"tag_name":"v0.2.0","prerelease":true,"assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+    assert vt_json(pre) is .None
+    let draft = r#"{"tag_name":"v0.2.0","draft":true,"assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+    assert vt_json(draft) is .None
+}
+
+test "release JSON asset URL policy applies to selected asset only" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let digest = "\"sha256:${lower}\""
+    let bad_urls = [
+        "http://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://user@github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://github.com:443/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe?x=1",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe#f",
+        "https://github.com/w3barsi/other/releases/download/v0.2.0/imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/../imgv.exe",
+        "https://github.com/w3barsi/imgv/releases/download/v0.2.0/%2e%2e/imgv.exe",
+        "https://evil.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe",
+        "",
+    ]
+    for u in bad_urls {
+        assert vt_json(vt_release_url(u, digest)) is .None
+    }
+    // Unrelated assets do not need to satisfy the asset URL policy.
+    let body = r#"{"tag_name":"v0.2.0","assets":[{"name":"notes.txt","browser_download_url":"https://example.com/notes.txt"},{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+    assert vt_info(body).sha256 == lower
+}
+
+test "release JSON page URL validation only sets page_url" {
+    let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let body = r#"{"tag_name":"v0.2.0","html_url":"http://github.com/w3barsi/imgv/releases/tag/v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+    let info = vt_info(body)
+    assert info.page_url == ""
+    assert info.sha256 == lower
+    let body2 = r#"{"tag_name":"v0.2.0","html_url":"https://evil.com/releases/tag/v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+    assert vt_info(body2).page_url == ""
+    let body3 = r#"{"tag_name":"v0.2.0","html_url":123,"assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+    assert vt_info(body3).page_url == ""
+    let body4 = r#"{"tag_name":"v0.2.0","html_url":"https://github.com/w3barsi/imgv/releases/tag/v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+    assert vt_info(body4).page_url == "https://github.com/w3barsi/imgv/releases/tag/v0.2.0"
+}
+
+test "release JSON malformed input never traps and returns none" {
+    let bad = [
+        "",
+        "   ",
+        "{",
+        "[]",
+        "null",
+        "123",
+        "\"text\"",
+        r#"{"tag_name":}"#,
+        r#"{"tag_name":"v0.2.0","assets":{}}"#,
+        r#"{"tag_name":"v0.2.0","assets":null}"#,
+        r#"{"tag_name":123,"assets":[]}"#,
+        r#"{"assets":[]}"#,
+        r#"{"tag_name":"v0.2.0","prerelease":"yes","assets":[]}"#,
+        r#"{"tag_name":"v0.2.0","assets":[123]}"#,
+        r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]} trailing"#,
+        r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}{}"#,
+    ]
+    for b in bad {
+        assert vt_json(b) is .None
+    }
+    // Invalid UTF-8 bytes in the JSON body.
+    let bad_utf8: Vec<u8> = [0x7Bu8, 0xFFu8, 0x7Du8]
+    assert imgv.release_from_json(bad_utf8) is .None
+    // Duplicate selected asset names are rejected as ambiguous.
+    let dup = r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}"#
+    assert vt_json(dup) is .None
+    // Leading/trailing JSON whitespace is accepted.
+    let ws_body = r#"
+        {"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]}
+    "#
+    assert vt_info(ws_body).version == "0.2.0"
+}
+
+// --- Window placement -----------------------------------------------------------------------
+
+test "window placement parse and format roundtrip" {
+    let p = imgv.WindowPlacement { x: -1920i32, y: -1080i32, w: 2560i32, h: 1440i32, max: true }
+    let text = p.format()
+    assert text == "-1920,-1080,2560,1440,1"
+    let parsed = imgv.parse_window_placement(text)
+    assert parsed is .Some(_)
+    let q = match parsed { .Some(v) => v, .None => return }
+    assert q == p
+    let p2 = imgv.WindowPlacement { x: 0i32, y: 0i32, w: 1080i32, h: 720i32, max: false }
+    assert p2.format() == "0,0,1080,720,0"
+    assert imgv.parse_window_placement(p2.format()) == .Some(p2)
+    let edge = imgv.WindowPlacement { x: -2147483648i32, y: 2147483647i32, w: 1i32, h: 1i32, max: false }
+    assert imgv.parse_window_placement(edge.format()) == .Some(edge)
+}
+
+test "window placement rejects invalid values" {
+    let bad = [
+        "",
+        "0,0,1080,720",
+        "0,0,1080,720,0,1",
+        "0,0,1080,720,2",
+        "0,0,1080,720,-1",
+        "0,0,1080,720,",
+        "0,0,1080,720,true",
+        "0,0,0,720,0",
+        "0,0,1080,0,0",
+        "0,0,-1080,720,0",
+        "0,0,1080,-1,0",
+        "a,0,1080,720,0",
+        "0,b,1080,720,0",
+        "0,0,1080,720,0 ",
+        " 0,0,1080,720,0",
+        "2147483648,0,1080,720,0",
+        "-2147483649,0,1080,720,0",
+        "0,0,2147483648,720,0",
+        "0,0,1080,2147483648,0",
+        "+0,0,1080,720,0",
+        "0,0,1080,720,00",
+        "0,0,1080,720,01",
+    ]
+    for b in bad {
+        assert imgv.parse_window_placement(b) is .None
+    }
+}
+
+// --- Helper and relaunch arguments ----------------------------------------------------------
+
+test "helper args roundtrip with spaces quotes backslashes non-ASCII and negative coordinates" {
+    let exe = "C:\\Users\\José\\AppData\\Local\\Programs\\imgv\\imgv.exe"
+    let file = "D:\\Photos\\2026\\Café \"quoted\" \\back\\图 1.png"
+    let page = "https://github.com/w3barsi/imgv/releases/tag/v0.2.0"
+    let placement = imgv.WindowPlacement { x: -1920i32, y: -1080i32, w: 1600i32, h: 900i32, max: true }
+    let a = imgv.HelperArgs {
+        current_exe: exe.clone(),
+        pid: 4321u32,
+        reopen: file.clone(),
+        window: .Some(placement),
+        fullscreen: false,
+        page_url: page.clone(),
+    }
+    let tokens = imgv.build_helper_args(a)
+    assert tokens.len() == 9u64
+    assert tokens[0] == "--apply-update"
+    assert tokens[1] == exe
+    assert tokens[2] == "4321"
+    assert tokens[3] == "--reopen"
+    assert tokens[4] == file
+    assert tokens[5] == "--window"
+    assert tokens[6] == "-1920,-1080,1600,900,1"
+    assert tokens[7] == "--page"
+    assert tokens[8] == page
+    let parsed_opt = imgv.parse_helper_args(tokens)
+    assert parsed_opt is .Some(_)
+    let parsed = match parsed_opt { .Some(v) => v, .None => return }
+    assert parsed.current_exe == exe
+    assert parsed.pid == 4321u32
+    assert parsed.reopen == file
+    assert parsed.window == .Some(placement)
+    assert !parsed.fullscreen
+    assert parsed.page_url == page
+    let rebuilt = imgv.build_helper_args(parsed)
+    assert vt_tokens_eq(tokens, rebuilt)
+}
+
+test "helper args minimal, fullscreen and forward-slash paths" {
+    let minimal = imgv.build_helper_args(imgv.HelperArgs { current_exe: "C:\\imgv\\imgv.exe", pid: 99u32 })
+    assert minimal.len() == 3u64
+    assert minimal[0] == "--apply-update"
+    assert minimal[1] == "C:\\imgv\\imgv.exe"
+    assert minimal[2] == "99"
+    let parsed_min = imgv.parse_helper_args(minimal)
+    assert parsed_min is .Some(_)
+    let pm = match parsed_min { .Some(v) => v, .None => return }
+    assert pm.reopen == ""
+    assert pm.window is .None
+    assert !pm.fullscreen
+    assert pm.page_url == ""
+
+    let placement = imgv.WindowPlacement { x: 10i32, y: 20i32, w: 800i32, h: 600i32, max: false }
+    let fs = imgv.HelperArgs {
+        current_exe: "C:/Program Files/imgv/imgv.exe",
+        pid: 7u32,
+        reopen: "C:/My Pictures/a b.png",
+        window: .Some(placement),
+        fullscreen: true,
+        page_url: "https://github.com/w3barsi/imgv/releases/tag/v0.3.0",
+    }
+    // Fullscreen omits the placement per the relaunch contract.
+    let fs_tokens = imgv.build_helper_args(fs)
+    assert fs_tokens.len() == 8u64
+    assert fs_tokens[5] == "--fullscreen"
+    assert fs_tokens[6] == "--page"
+    assert fs_tokens[7] == "https://github.com/w3barsi/imgv/releases/tag/v0.3.0"
+    let parsed_fs_opt = imgv.parse_helper_args(fs_tokens)
+    assert parsed_fs_opt is .Some(_)
+    let pf = match parsed_fs_opt { .Some(v) => v, .None => return }
+    assert pf.current_exe == "C:/Program Files/imgv/imgv.exe"
+    assert pf.pid == 7u32
+    assert pf.reopen == "C:/My Pictures/a b.png"
+    assert pf.fullscreen
+    assert pf.window is .None
+    assert pf.page_url == "https://github.com/w3barsi/imgv/releases/tag/v0.3.0"
+}
+
+test "helper args parser rejects malformed input" {
+    let cases: Vec<Vec<str>> = [
+        [],
+        ["--apply-update"],
+        ["--apply-update", "C:\\imgv\\imgv.exe"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "extra"],
+        ["--apply-update", "relative\\imgv.exe", "123"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "abc"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "0"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "-5"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "4294967296"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", " 12"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--reopen"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--reopen", "relative.png"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--reopen", ""],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--reopen", "C:\\a.png", "--reopen", "C:\\b.png"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--window"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--window", "0,0,0,720,0"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--window", "0,0,1080,720,0", "--window", "0,0,1080,720,0"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--window", "0,0,1080,720,0", "--fullscreen"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--fullscreen", "--fullscreen"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--page"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--page", "http://github.com/w3barsi/imgv/releases/tag/v0.2.0"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--page", "https://github.com/w3barsi/imgv/releases/tag/v0.2.0", "--page", "https://github.com/w3barsi/imgv/releases/tag/v0.2.0"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--unknown"],
+        ["--apply-update", "C:\\imgv\\imgv.exe", "123", "--fullscreen", "C:\\imgv\\imgv.exe"],
+        ["C:\\imgv\\imgv.exe", "123"],
+        ["--apply-update", "\\imgv.exe", "123"],
+    ]
+    for c in cases {
+        assert imgv.parse_helper_args(c) is .None
+    }
+    // Token order after the mandatory pair is flexible.
+    let flexible: Vec<str> = [
+        "--apply-update",
+        "C:\\imgv\\imgv.exe",
+        "123",
+        "--fullscreen",
+        "--reopen",
+        "C:\\a b.png",
+    ]
+    let parsed = imgv.parse_helper_args(flexible)
+    assert parsed is .Some(_)
+    let p = match parsed { .Some(v) => v, .None => return }
+    assert p.fullscreen && p.reopen == "C:\\a b.png"
+}
+
+test "relaunch args roundtrip and validation" {
+    let p = imgv.WindowPlacement { x: -800i32, y: 120i32, w: 1280i32, h: 800i32, max: false }
+    let a = imgv.RelaunchArgs {
+        reopen: "D:\\Photos\\Café \"x\" \\图 2.png",
+        window: .Some(p),
+        fullscreen: false,
+    }
+    let tokens = imgv.build_relaunch_args(a)
+    assert tokens.len() == 4u64
+    assert tokens[0] == "--reopen"
+    assert tokens[1] == "D:\\Photos\\Café \"x\" \\图 2.png"
+    assert tokens[2] == "--window"
+    assert tokens[3] == "-800,120,1280,800,0"
+    let parsed_opt = imgv.parse_relaunch_args(tokens)
+    assert parsed_opt is .Some(_)
+    let parsed = match parsed_opt { .Some(v) => v, .None => return }
+    assert parsed.reopen == "D:\\Photos\\Café \"x\" \\图 2.png"
+    assert parsed.window == .Some(p)
+    assert !parsed.fullscreen
+    assert vt_tokens_eq(tokens, imgv.build_relaunch_args(parsed))
+
+    let empty_tokens = imgv.build_relaunch_args(imgv.RelaunchArgs {})
+    assert empty_tokens.len() == 0u64
+    let empty_parsed = imgv.parse_relaunch_args(empty_tokens)
+    assert empty_parsed is .Some(_)
+    let ep = match empty_parsed { .Some(v) => v, .None => return }
+    assert ep.reopen == "" && ep.window is .None && !ep.fullscreen
+
+    let fs = imgv.RelaunchArgs { reopen: "C:\\a.png", window: .Some(p), fullscreen: true }
+    let fs_tokens = imgv.build_relaunch_args(fs)
+    assert fs_tokens.len() == 3u64
+    assert fs_tokens[0] == "--reopen"
+    assert fs_tokens[1] == "C:\\a.png"
+    assert fs_tokens[2] == "--fullscreen"
+    assert imgv.parse_relaunch_args(fs_tokens) == .Some(imgv.RelaunchArgs { reopen: "C:\\a.png", window: .None, fullscreen: true })
+
+    let bad: Vec<Vec<str>> = [
+        ["--reopen"],
+        ["--reopen", ""],
+        ["--reopen", "relative.png"],
+        ["--reopen", "C:\\a.png", "--reopen", "C:\\b.png"],
+        ["--window"],
+        ["--window", "0,0,0,720,0"],
+        ["--window", "0,0,1080,720,0", "--fullscreen"],
+        ["--fullscreen", "--window", "0,0,1080,720,0"],
+        ["--fullscreen", "--fullscreen"],
+        ["--page", "https://github.com/w3barsi/imgv/releases/tag/v0.2.0"],
+        ["--unknown"],
+        ["C:\\a.png"],
+        ["--reopen", "C:\\a.png", "extra"],
+    ]
+    for b in bad {
+        assert imgv.parse_relaunch_args(b) is .None
+    }
+}
+
+// --- Labels, statuses and click decision ----------------------------------------------------
+
+test "button label, statuses and helper texts" {
+    assert imgv.update_button_label("0.2.0", false) == "Update to v0.2.0"
+    assert imgv.update_button_label("0.2.0", true) == "Update v0.2.0"
+    assert imgv.STATUS_SAVE_FIRST == "Save your changes before updating."
+    assert imgv.STATUS_DOWNLOADING == "Downloading update…"
+    assert imgv.STATUS_SPAWN_FAILED == "Couldn't start the update."
+    assert imgv.STATUS_DOWNLOAD_FAILED == "Couldn't download the update."
+    assert imgv.STATUS_VERIFY_FAILED == "Couldn't verify the update."
+    assert imgv.BUTTON_UPDATING_LABEL == "Updating…"
+    assert imgv.helper_error_text(false) == imgv.HELPER_ERROR_TEXT
+    assert imgv.helper_error_text(false).contains("current version was kept")
+    assert imgv.helper_error_text(false).contains("Open the release page?")
+    assert imgv.helper_error_text(true).contains("Launch imgv manually")
+    assert imgv.helper_error_text(true) != imgv.helper_error_text(false)
+}
+
+test "update click decision blocks modified documents first" {
+    let mod_avail = imgv.UpdateClickState { modified: true, available: true }
+    let mod_not = imgv.UpdateClickState { modified: true, available: false }
+    let clean_avail = imgv.UpdateClickState { modified: false, available: true }
+    let clean_not = imgv.UpdateClickState { modified: false, available: false }
+    assert imgv.update_click_decision(mod_avail) == imgv.UpdateClick.SaveFirst
+    assert imgv.update_click_decision(mod_not) == imgv.UpdateClick.Ignore
+    assert imgv.update_click_decision(clean_avail) == imgv.UpdateClick.Start
+    assert imgv.update_click_decision(clean_not) == imgv.UpdateClick.Ignore
+}

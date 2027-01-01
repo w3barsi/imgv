@@ -82,15 +82,27 @@ test "load_file opens ICO, AVIF and HEIC samples" {
         assert ico.image.pixels.len() == ico.image.w.to_u64() * ico.image.h.to_u64() * 4u64
         assert ico.file_bytes > 0u64
 
-        let avif = imgv.load_file("testdata/fox.profile0.8bpc.yuv420.avif")?
-        assert avif.format == .Avif
-        assert avif.color == .Rgb
-        assert avif.image.w > 0u32 && avif.image.h > 0u32
+        // Bare Windows runners may lack the Store AVIF/HEIC codecs. Probe each codec with
+        // Wic.info (3 = unsupported/no codec) and skip only that format's decode assertions.
+        let avif_raw = std.sys.Fs.read("testdata/fox.profile0.8bpc.yuv420.avif")?
+        let avif_w: u32 = 0u32
+        let avif_h: u32 = 0u32
+        if imgv.Wic.info(avif_raw.view_of(), mut avif_w, mut avif_h) != 3i32 {
+            let avif = imgv.load_file("testdata/fox.profile0.8bpc.yuv420.avif")?
+            assert avif.format == .Avif
+            assert avif.color == .Rgb
+            assert avif.image.w > 0u32 && avif.image.h > 0u32
+        }
 
-        let heic = imgv.load_file("testdata/sample.heic")?
-        assert heic.format == .Heic
-        assert heic.color == .Rgb
-        assert heic.image.w > 0u32 && heic.image.h > 0u32
+        let heic_raw = std.sys.Fs.read("testdata/sample.heic")?
+        let heic_w: u32 = 0u32
+        let heic_h: u32 = 0u32
+        if imgv.Wic.info(heic_raw.view_of(), mut heic_w, mut heic_h) != 3i32 {
+            let heic = imgv.load_file("testdata/sample.heic")?
+            assert heic.format == .Heic
+            assert heic.color == .Rgb
+            assert heic.image.w > 0u32 && heic.image.h > 0u32
+        }
     }
 }
 

@@ -39,6 +39,12 @@ pub enum Msg {
     Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool }
     /// Timer wake for the refine pump (debounce deadline or in-flight poll); no state effect itself.
     RefineTick
+    /// Toolbar update button clicked.
+    UpdateClick
+    /// Timer wake for the update pump while a check or download is in flight.
+    UpdateTick
+    /// Relaunch restore: enter fullscreen without the keyboard hint status.
+    RestoreFullscreen
 }
 
 pub struct State {
@@ -98,6 +104,9 @@ pub struct State {
     status: str = ""
     has_error: bool = false
     error_text: str = ""
+
+    // Background update check / download state (see update.blood).
+    update: UpdateState = UpdateState {}
 
     // GPU image slot (drained between Runner turns).
     image: ui.ImageId = ui.ImageId.none()
@@ -809,6 +818,17 @@ fn handle_msg(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
         }
         .RefineTick => {}
+        .UpdateClick => {
+            let r = update_handle_click(mut s.update, s.modified)
+            if !r.status.is_empty() { s.status = r.status }
+        }
+        .UpdateTick => {}
+        .RestoreFullscreen => {
+            if !s.fullscreen {
+                s.fullscreen = true
+                cmds.fullscreen()
+            }
+        }
     }
 }
 
@@ -829,6 +849,9 @@ fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         } else if s.refine_want != 0u32 && s.refine_deadline_ns != 0u64 {
             sh.at("refine-due", s.refine_deadline_ns, Msg.RefineTick)
         }
+    }
+    if update_needs_poll(s.update) {
+        sh.every("update-poll", std.time.Duration { ns: UPDATE_POLL_NS.to_i64() }, Msg.UpdateTick)
     }
 }
 
@@ -930,6 +953,17 @@ fn draw_toolbar(s: State, theme: ui.Theme, mut v: ui.View<Msg>) {
         pad: ui.Insets.xy(10.0, 5.0),
         font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
     })
+    let update_btn = v.style(ui.Style {
+        bg: .Some(theme.accent),
+        hover_bg: .Some(ui.Color.from_rgb(0xef4444u32, 1.0)),
+        pressed_bg: .Some(ui.Color.from_rgb(0xb91c1cu32, 1.0)),
+        border: .Some(theme.accent),
+        border_w: 1.0,
+        radius: 6.0,
+        color: .Some(ui.Color.from_rgb(0xfafafau32, 1.0)),
+        pad: ui.Insets.xy(10.0, 5.0),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM),
+    })
     v.row("toolbar", ui.Box {
         style: bar_style,
         w: .Fill,
@@ -955,6 +989,16 @@ fn draw_toolbar(s: State, theme: ui.Theme, mut v: ui.View<Msg>) {
         v.button_styled("tb-save", "Save", btn, Msg.Save)
         v.button_styled("tb-saveas", "Save As", btn, Msg.SaveAsDialog)
         v.button_styled("tb-info", "Info", btn, Msg.ToggleInfo)
+        match s.update.phase {
+            .Available => {
+                let label = update_button_label(s.update.version, s.win_w < 1100.0)
+                v.button_styled("tb-update", label, update_btn, Msg.UpdateClick)
+            }
+            .Downloading => {
+                v.button_styled("tb-update", BUTTON_UPDATING_LABEL, update_btn, Msg.UpdateClick)
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1302,6 +1346,26 @@ fn pump_refine(
     }
 }
 
+/// Update pump, run in the Runner loop body between turns (never blocks): drains background
+/// check/download results, sends pending download requests, spawns the helper on success and
+/// asks the Runner to quit. All network/file work stays in the update worker (update.blood).
+fn pump_update(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    mut s: State,
+    update_req_ch: std.sync.Channel<UpdateReq>,
+    update_res_ch: std.sync.Channel<UpdateRes>,
+) needs { UpdateSys } {
+    let ctx = UpdateApplyContext {
+        file_path: s.path.clone(),
+        fullscreen: s.fullscreen,
+        hwnd: r.window_handle(ui.app.MAIN),
+    }
+    let tick = update_pump(mut s.update, update_req_ch, update_res_ch, ctx)
+    if !tick.status.is_empty() { s.status = tick.status }
+    if tick.changed { r.invalidate(ui.app.MAIN) }
+    if tick.quit { r.request_quit() }
+}
+
 fn drain_gpu(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost } {
     if s.need_release {
         let old = s.image
@@ -1371,15 +1435,27 @@ fn print_help() needs { std.sys.Stdio } {
 }
 
 /// Runs the viewer with the arguments in `std.os.args()`. Returns the process exit code.
-pub fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, windesk.Host, Wic, std.tasks.Tasks } {
+pub fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost, windesk.Host, Wic, std.tasks.Tasks, UpdateSys } {
     let args = std.os.args()
+    if args.len() > 0u64 && args[0] == "--apply-update" {
+        return run_helper(args)
+    }
     let open_arg = ""
     let show_help = false
     let show_version = false
+    let relaunch_tokens: Vec<str> = []
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i]
-        if a == "--help" || a == "-h" {
+        if a == "--reopen" || a == "--window" {
+            relaunch_tokens.push(a.clone())
+            if i + 1u64 < args.len() {
+                relaunch_tokens.push(args[i + 1u64].clone())
+                i += 1u64
+            }
+        } else if a == "--fullscreen" {
+            relaunch_tokens.push(a.clone())
+        } else if a == "--help" || a == "-h" {
             show_help = true
         } else if a == "--version" || a == "-V" {
             show_version = true
@@ -1393,12 +1469,30 @@ pub fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.Window
         return 0u8
     }
     if show_version {
-        print_out("imgv 0.1.0\n")
+        print_out("imgv ${APP_VERSION}\n")
         return 0u8
+    }
+    let relaunch = match parse_relaunch_args(relaunch_tokens) {
+        .Some(v) => v,
+        .None => RelaunchArgs {},
+    }
+    let relaunch_window: Option<WindowPlacement> = relaunch.window
+    let relaunch_fullscreen = relaunch.fullscreen
+    if open_arg.is_empty() && !relaunch.reopen.is_empty() {
+        open_arg = relaunch.reopen.clone()
+    }
+    let _ = startup_cleanup()
+    let checks_enabled = true
+    match std.sys.Env.var("IMGV_NO_UPDATE_CHECK") {
+        .Some(v) => {
+            if v == "1" { checks_enabled = false }
+        }
+        .None => {}
     }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let state = State {}
+    state.update = update_start_state(checks_enabled)
     if !open_arg.is_empty() {
         load_and_show(mut state, open_arg)
     }
@@ -1407,24 +1501,83 @@ pub fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.Window
     // `req_ch` stops the worker at exit (the scope joins its task).
     let req_ch = std.sync.Channel.new<RefineReq>(1u64)
     let res_ch = std.sync.Channel.new<RefineRes>(4u64)
+    // Background update worker: one cancel context per run so quitting aborts an in-flight
+    // check/download promptly before the scope joins the worker.
+    let update_req_ch = std.sync.Channel.new<UpdateReq>(1u64)
+    let update_res_ch = std.sync.Channel.new<UpdateRes>(2u64)
+    let update_cancel = UpdateSys.cancel_new()
+    let layout_done = match relaunch_window {
+        .Some(_) => false,
+        .None => !relaunch_fullscreen,
+    }
     let saw_open = false
     let turns = 0u64
     let code = scope {
         let worker: std.tasks.Task<u32, std.tasks.NoError> = fork {
             refine_worker(req_ch, res_ch)
         }
+        let upd_worker: std.tasks.Task<u32, std.tasks.NoError> = fork {
+            update_worker(update_req_ch, update_res_ch, update_cancel)
+        }
+        match update_start_request(state.update) {
+            .Some(ureq) => match update_req_ch.try_send(ureq) {
+                .Ok(_) => {}
+                .Err(_) => update_start_send_failed(mut state.update),
+            },
+            .None => {}
+        }
+        // Wake the first turn immediately when a relaunch asks for a placement/fullscreen, so the
+        // loop body applies it without waiting for the idle sleep (even when update checks are off).
+        if !layout_done { r.wake_now() }
         while r.next(mut state, shell, draw, |mut s, move msg, mut cmds| { handle_msg(mut s, move msg, mut cmds) }) {
             turns += 1u64
             if r.is_open(ui.app.MAIN) { saw_open = true }
+            if !layout_done {
+                let hwnd = r.window_handle(ui.app.MAIN)
+                if hwnd != 0u64 {
+                    match relaunch_window {
+                        .Some(p) => {
+                            let _ = UpdateSys.placement_apply(hwnd, Placement {
+                                x: p.x,
+                                y: p.y,
+                                w: p.w,
+                                h: p.h,
+                                max: p.max,
+                            })
+                        }
+                        .None => {}
+                    }
+                    let fullscreen_sent = if relaunch_fullscreen {
+                        r.send(mut state, ui.app.MAIN, Msg.RestoreFullscreen, |mut s, move msg, mut cmds| { handle_msg(mut s, move msg, mut cmds) })
+                    } else {
+                        true
+                    }
+                    if fullscreen_sent {
+                        layout_done = true
+                        r.invalidate(ui.app.MAIN)
+                    } else {
+                        r.wake_now()
+                    }
+                } else {
+                    r.wake_now()
+                }
+            }
             pump_refine(mut r, mut state, req_ch, res_ch)
+            pump_update(mut r, mut state, update_req_ch, update_res_ch)
             drain_gpu(mut r, mut state)
             if turns > 20_000_000u64 { break }
         }
+        if update_cancel != 0u64 { UpdateSys.cancel_signal(update_cancel) }
+        std.sync.Channel.close(update_req_ch)
+        let _ = std.tasks.Task.join<u32, std.tasks.NoError>(move upd_worker)
+        std.sync.Channel.release<UpdateReq>(move update_req_ch)
+        if update_cancel != 0u64 { UpdateSys.cancel_free(update_cancel) }
         std.sync.Channel.close(req_ch)
         let _ = std.tasks.Task.join<u32, std.tasks.NoError>(move worker)
         std.sync.Channel.release<RefineReq>(move req_ch)
         if saw_open { 0u8 } else { 2u8 }
     }
     std.sync.Channel.release<RefineRes>(move res_ch)
+    std.sync.Channel.release<UpdateRes>(move update_res_ch)
     code
 }

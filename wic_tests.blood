@@ -49,6 +49,10 @@ test "wic scaled decode streams oversize image" {
 test "wic scaled decode clamps and scales small images" {
     provide { std.sys.SystemFs, imgv.Wic } {
         let bytes = std.sys.Fs.read("testdata/fox.profile0.8bpc.yuv420.avif")?
+        // Bare Windows runners may lack the Store AVIF/HEIC codecs; Wic.info returns 3 when unsupported.
+        let probe_w: u32 = 0u32
+        let probe_h: u32 = 0u32
+        if imgv.Wic.info(bytes.view_of(), mut probe_w, mut probe_h) == 3i32 { return }
         let half = imgv.wic_decode_scaled(bytes.view_of(), 602u32, 400u32)?
         assert half.w == 602u32 && half.h == 400u32
         assert half.pixels.len() == 602u64 * 400u64 * 4u64
@@ -84,6 +88,10 @@ test "wic decodes ICO" {
 test "wic decodes HEIC" {
     provide { std.sys.SystemFs, imgv.Wic } {
         let bytes = std.sys.Fs.read("testdata/sample.heic")?
+        // Bare Windows runners may lack the Store HEIF codec; Wic.info returns 3 when unsupported.
+        let probe_w: u32 = 0u32
+        let probe_h: u32 = 0u32
+        if imgv.Wic.info(bytes.view_of(), mut probe_w, mut probe_h) == 3i32 { return }
         let img = imgv.wic_decode(bytes.view_of())?
         std.dbg("heic dims ${img.w}x${img.h} opaque ${opaque_count(img)}", std.dbg_site())
         assert img.w > 0u32
@@ -96,6 +104,10 @@ test "wic decodes HEIC" {
 test "wic decodes AVIF" {
     provide { std.sys.SystemFs, imgv.Wic } {
         let bytes = std.sys.Fs.read("testdata/fox.profile0.8bpc.yuv420.avif")?
+        // Bare Windows runners may lack the Store AVIF codec; Wic.info returns 3 when unsupported.
+        let probe_w: u32 = 0u32
+        let probe_h: u32 = 0u32
+        if imgv.Wic.info(bytes.view_of(), mut probe_w, mut probe_h) == 3i32 { return }
         let img = imgv.wic_decode(bytes.view_of())?
         std.dbg("avif dims ${img.w}x${img.h} opaque ${opaque_count(img)}", std.dbg_site())
         assert img.w > 0u32

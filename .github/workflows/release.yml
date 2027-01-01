@@ -1,0 +1,231 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      BLOOD_VERSION: "0.0.26"
+      BLOOD_ARCHIVE_URL: "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip"
+      BLOOD_ARCHIVE_SHA256: "99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install pinned Blood and verify clang
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $clang = Get-Command clang -ErrorAction SilentlyContinue
+          if (-not $clang) {
+              throw "clang was not found on PATH; Blood requires clang >= 16."
+          }
+          $clangVersionText = (& $clang.Source --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+              throw "clang --version failed with exit code $LASTEXITCODE."
+          }
+          $clangMatch = [regex]::Match($clangVersionText, "clang version (\d+)\.")
+          if (-not $clangMatch.Success) {
+              throw "Could not parse clang version from: $clangVersionText"
+          }
+          $clangMajor = [int]$clangMatch.Groups[1].Value
+          if ($clangMajor -lt 16) {
+              throw "clang $clangMajor is too old; Blood requires clang >= 16."
+          }
+          Write-Host "clang $clangMajor OK: $clangVersionText"
+
+          $version = $env:BLOOD_VERSION
+          $zipPath = Join-Path $env:RUNNER_TEMP "blood-$version-windows-x86_64.zip"
+          $installDir = Join-Path $env:RUNNER_TEMP "blood-$version"
+          Write-Host "Downloading $env:BLOOD_ARCHIVE_URL"
+          Invoke-WebRequest -Uri $env:BLOOD_ARCHIVE_URL -OutFile $zipPath
+
+          $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedHash = $env:BLOOD_ARCHIVE_SHA256.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+              throw "Blood archive SHA-256 mismatch: expected $expectedHash, got $actualHash."
+          }
+
+          if (Test-Path -Path $installDir) {
+              Remove-Item -Path $installDir -Recurse -Force
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
+          $bloodBin = Join-Path $installDir "bin"
+          if (-not (Test-Path -Path (Join-Path $bloodBin "blood.exe"))) {
+              throw "Blood archive did not contain bin\blood.exe."
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bloodBin
+          $env:PATH = "$bloodBin;$env:PATH"
+
+          $bloodVersion = (& blood --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+              throw "blood --version failed with exit code $LASTEXITCODE."
+          }
+          if ($bloodVersion -notmatch ("^blood\s+" + [regex]::Escape($version) + "(\s|$)")) {
+              throw "Unexpected Blood version '$bloodVersion'; expected $version."
+          }
+          Write-Host $bloodVersion
+
+      - name: Verify tag matches package and app version
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $packageText = Get-Content -Path "package.blood" -Raw
+          $packageMatch = [regex]::Match($packageText, '(?m)^\s*version\s*:\s*"([^"]+)"\s*$')
+          if (-not $packageMatch.Success) {
+              throw "Could not read version from package.blood."
+          }
+          $packageVersion = $packageMatch.Groups[1].Value
+
+          $versionText = Get-Content -Path "version.blood" -Raw
+          $appMatch = [regex]::Match($versionText, '(?m)^\s*pub\s+const\s+APP_VERSION\s*:\s*str\s*=\s*"([^"]+)"')
+          if (-not $appMatch.Success) {
+              throw "Could not read APP_VERSION from version.blood."
+          }
+          $appVersion = $appMatch.Groups[1].Value
+
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+              throw "Tag '$tag' is not in vMAJOR.MINOR.PATCH form."
+          }
+          if ($tag -ne "v$packageVersion") {
+              throw "Tag '$tag' does not match package.blood version '$packageVersion'."
+          }
+          if ($tag -ne "v$appVersion") {
+              throw "Tag '$tag' does not match version.blood APP_VERSION '$appVersion'."
+          }
+          if ($packageVersion -ne $appVersion) {
+              throw "package.blood version '$packageVersion' does not match version.blood APP_VERSION '$appVersion'."
+          }
+          Write-Host "Tag $tag matches package.blood and version.blood."
+
+      - name: Check
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood check
+          if ($LASTEXITCODE -ne 0) {
+              throw "blood check failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Test
+        run: |
+          $ErrorActionPreference = "Stop"
+          blood test
+          if ($LASTEXITCODE -ne 0) {
+              throw "blood test failed with exit code $LASTEXITCODE."
+          }
+
+      - name: Lint
+        run: |
+          $ErrorActionPreference = "Stop"
+          $lintOutput = & blood lint --json
+          $lintExit = $LASTEXITCODE
+          if ([string]::IsNullOrWhiteSpace(($lintOutput -join ""))) {
+              throw "blood lint produced no output (exit $lintExit)."
+          }
+          $lint = ($lintOutput -join "`n") | ConvertFrom-Json
+          $imgvFindings = @($lint.findings | Where-Object { $_.span.file -notmatch '^vendor[\\/]' })
+          if ($lintExit -ne 0 -or $imgvFindings.Count -gt 0) {
+              $lint.findings | ForEach-Object {
+                  Write-Host "$($_.span.file):$($_.span.line): $($_.severity) lint[$($_.rule)]: $($_.message)"
+              }
+              throw "blood lint failed: exit $lintExit, $($imgvFindings.Count) imgv finding(s), $($lint.warnings) warning(s), $($lint.errors) error(s)."
+          }
+          Write-Host "blood lint: 0 imgv findings."
+
+      - name: Build release exe
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          blood build imgv.main --release -o "dist\imgv.exe"
+          if ($LASTEXITCODE -ne 0) {
+              throw "blood build failed with exit code $LASTEXITCODE."
+          }
+          if (-not (Test-Path -LiteralPath "dist\imgv.exe")) {
+              throw "blood build did not produce dist\imgv.exe."
+          }
+
+      - name: Write checksum
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exePath = Join-Path (Get-Location).Path "dist\imgv.exe"
+          $shaPath = Join-Path (Get-Location).Path "dist\imgv.exe.sha256"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+              throw "dist\imgv.exe was not built."
+          }
+          $hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $content = "$hash  imgv.exe`n"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText($shaPath, $content, $utf8NoBom)
+          if ([System.IO.File]::ReadAllText($shaPath, $utf8NoBom) -ne $content) {
+              throw "Failed to write dist\imgv.exe.sha256."
+          }
+          Write-Host "Wrote dist\imgv.exe.sha256: $($content.TrimEnd())"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+          $repo = $env:GITHUB_REPOSITORY
+          $exePath = Join-Path (Get-Location).Path "dist\imgv.exe"
+          $shaPath = Join-Path (Get-Location).Path "dist\imgv.exe.sha256"
+          foreach ($asset in @($exePath, $shaPath)) {
+              if (-not (Test-Path -LiteralPath $asset)) {
+                  throw "Missing release asset: $asset"
+              }
+          }
+
+          $release = $null
+          $viewJson = & gh release view $tag --repo $repo --json isDraft
+          if ($LASTEXITCODE -eq 0) {
+              $release = ($viewJson | Out-String) | ConvertFrom-Json
+          }
+          if ($null -eq $release) {
+              Write-Host "No release exists for $tag; creating draft release."
+              & gh release create $tag --repo $repo --draft --title "imgv $tag" --generate-notes
+              if ($LASTEXITCODE -ne 0) {
+                  throw "gh release create failed with exit code $LASTEXITCODE."
+              }
+          } else {
+              Write-Host "Release $tag already exists (draft=$($release.isDraft))."
+          }
+
+          & gh release upload $tag $exePath $shaPath --repo $repo --clobber
+          if ($LASTEXITCODE -ne 0) {
+              throw "gh release upload failed with exit code $LASTEXITCODE."
+          }
+
+          $releaseJson = & gh release view $tag --repo $repo --json assets,isDraft
+          if ($LASTEXITCODE -ne 0) {
+              throw "gh release view failed with exit code $LASTEXITCODE."
+          }
+          $release = ($releaseJson | Out-String) | ConvertFrom-Json
+          $assetNames = @($release.assets | ForEach-Object { $_.name })
+          foreach ($expected in @("imgv.exe", "imgv.exe.sha256")) {
+              if ($assetNames -notcontains $expected) {
+                  throw "Release $tag is missing asset $expected (found: $($assetNames -join ', '))."
+              }
+          }
+          Write-Host "Release assets present: $($assetNames -join ', ')"
+
+          if ($release.isDraft) {
+              Write-Host "Publishing draft release $tag."
+              & gh release edit $tag --repo $repo --draft=false
+              if ($LASTEXITCODE -ne 0) {
+                  throw "gh release edit --draft=false failed with exit code $LASTEXITCODE."
+              }
+          } else {
+              Write-Host "Release $tag is already published."
+          }

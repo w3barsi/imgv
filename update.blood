@@ -1,0 +1,637 @@
+/// Update orchestration (PLAN sections 2-5): updates directory and stale cleanup, the background
+/// check/download worker, Runner-loop state transitions without any UI dependency, and the
+/// windowless `--apply-update` helper mode. Side effects go through `UpdateSys` (plus
+/// `std.sys.Fs` for the updates directory and startup cleanup), so tests use `UpdateSys.Memory`
+/// and `MemFs`.
+namespace imgv
+
+// ---------------------------------------------------------------------------------------------
+// Paths, release URL and stale cleanup (PLAN section 4).
+// ---------------------------------------------------------------------------------------------
+
+/// `https://api.github.com/repos/<owner>/<name>/releases/latest`.
+pub fn release_latest_url() -> str {
+    let a = "https://api.github.com/repos/"
+    let b = std.text.concat(a, REPO_OWNER)
+    let c = std.text.concat(b, "/")
+    let d = std.text.concat(c, REPO_NAME)
+    std.text.concat(d, "/releases/latest")
+}
+
+priv fn upd_join(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    let n = dir.len()
+    let last = dir.byte(n - 1u64)
+    if last == 47u8 || last == 92u8 {
+        return std.text.concat(dir, name)
+    }
+    // Forward-slash base paths (MemFs tests, forward-slash Windows paths) keep '/'; everything
+    // else uses Windows '\'.
+    let sep = if dir.contains("/") && !dir.contains("\\") { "/" } else { "\\" }
+    let d = std.text.concat(dir, sep)
+    std.text.concat(d, name)
+}
+
+/// `<local_appdata>\imgv\updates` (forward-slash bases keep '/'); empty when `local_appdata` is
+/// empty.
+pub fn updates_dir(local_appdata: str) -> str {
+    if local_appdata.is_empty() { return "" }
+    let a = upd_join(local_appdata, "imgv")
+    upd_join(a, "updates")
+}
+
+/// Download file name `imgv-<version>.exe`; empty unless `version` parses strictly as
+/// `MAJOR.MINOR.PATCH`.
+pub fn update_file_name(version: str) -> str {
+    match semver_parse(version) {
+        .Some(_) => {}
+        .None => return "",
+    }
+    let a = std.text.concat("imgv-", version)
+    std.text.concat(a, ".exe")
+}
+
+/// Final download path `<updates_dir>\imgv-<version>.exe`; empty when `updates_dir` is empty or
+/// `version` is not a strict SemVer.
+pub fn update_dest_path(updates_dir: str, version: str) -> str {
+    if updates_dir.is_empty() { return "" }
+    let name = update_file_name(version)
+    if name.is_empty() { return "" }
+    upd_join(updates_dir, name)
+}
+
+/// Counts returned by [[cleanup_stale]].
+@derive(Eq, Show, Copy)
+pub struct StaleCleanup {
+    pub removed_parts: u64
+    pub removed_exes: u64
+    pub removed_new: bool
+}
+
+priv fn upd_is_stale(modified_ns: i64, now_ns: i64, max_age_ns: u64) -> bool {
+    if now_ns <= modified_ns { return false }
+    if modified_ns <= 0i64 {
+        // Epoch/negative timestamps (virtual filesystems) are older than any positive threshold.
+        return now_ns.to_u64() >= max_age_ns
+    }
+    now_ns.to_u64() - modified_ns.to_u64() >= max_age_ns
+}
+
+priv fn upd_stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.stat(path)? }
+    match raw {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn upd_remove_opt(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok
+}
+
+/// Best-effort startup cleanup (normal viewer launch only, never helper mode): removes
+/// `updates\*.part` older than 1 hour, `updates\imgv-*.exe` older than 1 day, and
+/// `<exe_path>.new` older than 1 day. Only regular files are removed; a missing directory and
+/// all I/O errors are ignored.
+pub fn cleanup_stale(
+    updates_dir: str,
+    exe_path: str,
+    now_ns: i64,
+) -> StaleCleanup needs { std.sys.Fs } {
+    let removed_parts = 0u64
+    let removed_exes = 0u64
+    let removed_new = false
+    if !updates_dir.is_empty() {
+        let listed: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(updates_dir)?
+        } catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+        };
+        for entry in listed {
+            if entry.kind != std.sys.FileKind.File { continue }
+            let name = entry.name.clone()
+            let is_part = name.ends_with(".part")
+            let is_exe = name.starts_with("imgv-") && name.ends_with(".exe")
+            if !is_part && !is_exe { continue }
+            let full = upd_join(updates_dir, name)
+            let st = match upd_stat_opt(full) {
+                .Some(v) => v,
+                .None => continue,
+            };
+            let max_age = if is_part { UPDATE_STALE_PART_AGE_NS } else { UPDATE_STALE_EXE_AGE_NS }
+            if !upd_is_stale(st.modified.ns, now_ns, max_age) { continue }
+            if upd_remove_opt(full) {
+                if is_part { removed_parts += 1u64 } else { removed_exes += 1u64 }
+            }
+        }
+    }
+    if !exe_path.is_empty() {
+        let new_path = std.text.concat(exe_path, ".new")
+        match upd_stat_opt(new_path) {
+            .Some(st) => {
+                if upd_is_stale(st.modified.ns, now_ns, UPDATE_STALE_EXE_AGE_NS) {
+                    if upd_remove_opt(new_path) { removed_new = true }
+                }
+            }
+            .None => {}
+        }
+    }
+    StaleCleanup { removed_parts, removed_exes, removed_new }
+}
+
+/// Startup cleanup for a normal viewer launch: resolves `%LOCALAPPDATA%` and the current exe via
+/// `UpdateSys`, then runs [[cleanup_stale]] with the wall clock. Never call in helper mode.
+pub fn startup_cleanup() -> StaleCleanup needs { std.sys.Fs, std.sys.Clock, UpdateSys } {
+    let local = UpdateSys.local_appdata()
+    let dir = updates_dir(local)
+    let exe = UpdateSys.exe_path()
+    let now = std.time.wall_ns()
+    cleanup_stale(dir, exe, now)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Worker protocol and pure request processing (PLAN section 2).
+// ---------------------------------------------------------------------------------------------
+
+/// Update lifecycle phase (no Failed phase: check failures return to `Idle`, download failures
+/// return to `Available` with a status message).
+@derive(Eq, Show, Copy)
+pub enum UpdatePhase {
+    Idle
+    Checking
+    Available
+    Downloading
+}
+
+/// Update UI state (mirrors PLAN section 2's State fields). All functions in this file mutate it
+/// in place, so app State can embed it as `update: UpdateState = UpdateState {}`.
+@derive(Eq, Show)
+pub struct UpdateState {
+    pub phase: UpdatePhase = .Idle
+    pub version: str = ""
+    pub asset_url: str = ""
+    pub sha256: str = ""
+    pub size: u64 = 0u64
+    pub page_url: str = ""
+    pub gen: u64 = 0u64
+    pub busy: bool = false
+    pub pending: bool = false
+}
+
+/// Worker request. `gen` is echoed in the matching [[UpdateRes]].
+@derive(Eq, Show)
+pub enum UpdateReq {
+    Check { gen: u64 }
+    Download { url: str, sha256: str, version: str, gen: u64 }
+}
+
+/// Download/verification outcome mapped from `DownloadResult`: `.ChecksumMismatch` becomes
+/// `.VerifyFailed`; `.Io`, `.Network`, `.HttpStatus`, `.TooLarge`, `.Invalid` and local path
+/// failures collapse to `.Failed`.
+@derive(Eq, Show, Copy)
+pub enum UpdateDownloadStatus {
+    Ok
+    Cancelled
+    Failed
+    VerifyFailed
+}
+
+/// Worker result. `Checked` carries `.Some(info)` only for an available update with a valid
+/// 64-hex `sha256`; every no-update/failure/cancel is `.None`. Results echo the request `gen`.
+@derive(Eq, Show)
+pub enum UpdateRes {
+    Checked { gen: u64, info: Option<UpdateInfo> }
+    Downloaded { gen: u64, status: UpdateDownloadStatus }
+}
+
+/// Fetches the latest release and, when the API digest is absent, its `imgv.exe.sha256` fallback.
+/// Returns `.Some(info)` only with a valid `sha256`; any network/HTTP/timeout/cancel/size/JSON/
+/// checksum failure or older/equal/malformed release returns `.None` silently.
+pub fn check_update(cancel: u64) -> Option<UpdateInfo> needs { UpdateSys } {
+    let url = release_latest_url()
+    let body = match UpdateSys.http_get(url, MAX_RELEASE_RESPONSE_BYTES, cancel) {
+        .Ok(b) => b,
+        _ => return .None,
+    };
+    let info = match release_from_json(body) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if info.sha256.is_empty() {
+        if info.checksum_url.is_empty() { return .None }
+        let checksum_url = info.checksum_url.clone()
+        let cbody = match UpdateSys.http_get(
+            checksum_url,
+            MAX_CHECKSUM_RESPONSE_BYTES,
+            cancel,
+        ) {
+            .Ok(b) => b,
+            _ => return .None,
+        };
+        let sha = match parse_checksum_bytes(cbody) {
+            .Some(v) => v,
+            .None => return .None,
+        };
+        if !is_valid_sha256(sha) { return .None }
+        info.sha256 = sha
+    }
+    if !is_valid_sha256(info.sha256) { return .None }
+    .Some(info)
+}
+
+/// Downloads and verifies an update to `<local_appdata>\imgv\updates\imgv-<version>.exe`. Creates
+/// the updates directory first. Cancellation is reported as `.Cancelled`; a checksum mismatch as
+/// `.VerifyFailed`; every other failure (missing local appdata, invalid version/digest,
+/// directory-creation error, network/HTTP/too-large/I/O/invalid) as `.Failed`.
+pub fn download_update(
+    url: str,
+    version: str,
+    sha256: str,
+    cancel: u64,
+) -> UpdateDownloadStatus needs { UpdateSys, std.sys.Fs } {
+    if !is_valid_asset_url(url) { return .Failed }
+    let local = UpdateSys.local_appdata()
+    let dir = updates_dir(local)
+    let dest = update_dest_path(dir, version)
+    if dest.is_empty() { return .Failed }
+    let sha = match normalize_sha256(sha256) {
+        .Some(v) => v,
+        .None => return .Failed,
+    };
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !made { return .Failed }
+    match UpdateSys.download(url, dest, sha, MAX_UPDATE_BYTES, cancel) {
+        .Ok => .Ok,
+        .Cancelled => .Cancelled,
+        .ChecksumMismatch => .VerifyFailed,
+        .Network | .HttpStatus | .TooLarge | .Io | .Invalid => .Failed,
+    }
+}
+
+/// Worker loop: receives requests from `req_ch` until it closes, handles each through
+/// [[check_update]]/[[download_update]] (all network calls receive `cancel`), and sends one
+/// [[UpdateRes]] per request on `res_ch`. Returns 0 when `req_ch` closes or a result send fails
+/// because `res_ch` is closed. Callable inside `fork { ... }`.
+pub fn update_worker(
+    req_ch: std.sync.Channel<UpdateReq>,
+    res_ch: std.sync.Channel<UpdateRes>,
+    cancel: u64,
+) -> u32 needs { UpdateSys, std.sys.Fs } {
+    loop {
+        let got = try { req_ch.recv()? }
+        let req = match got {
+            .Ok(r) => r,
+            .Err(_) => break,
+        };
+        let res = match req {
+            .Check { gen } => UpdateRes.Checked { gen, info: check_update(cancel) },
+            .Download { url, sha256, version, gen } => UpdateRes.Downloaded {
+                gen,
+                status: download_update(url, version, sha256, cancel),
+            },
+        };
+        match res_ch.send(res) {
+            .Ok(_) => {}
+            .Err(_) => break,
+        }
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------------------------
+// State transitions usable by the Runner loop without UI types (PLAN sections 2, 3, 5).
+// ---------------------------------------------------------------------------------------------
+
+/// Initial update state for a normal launch. With checks enabled: `Checking`, `gen = 1`,
+/// `busy = true` (send [[update_start_request]] before the first loop turn). Disabled: defaults
+/// (`Idle`).
+pub fn update_start_state(checks_enabled: bool) -> UpdateState {
+    if checks_enabled {
+        UpdateState { phase: .Checking, gen: 1u64, busy: true }
+    } else {
+        UpdateState {}
+    }
+}
+
+/// The initial `Check { gen: 1 }` request for a state from [[update_start_state]] with checks
+/// enabled; `.None` otherwise.
+pub fn update_start_request(st: UpdateState) -> Option<UpdateReq> {
+    if st.phase == .Checking && st.busy && st.gen == 1u64 {
+        .Some(UpdateReq.Check { gen: st.gen })
+    } else {
+        .None
+    }
+}
+
+/// Reverts the initial `Checking` state to silent `Idle` when sending the first Check request
+/// failed (worker unavailable). Keeps `gen`; clears the other fields.
+pub fn update_start_send_failed(mut st: UpdateState) {
+    if st.phase == .Checking {
+        st.phase = .Idle
+        st.version = ""
+        st.asset_url = ""
+        st.sha256 = ""
+        st.size = 0u64
+        st.page_url = ""
+        st.busy = false
+        st.pending = false
+    }
+}
+
+/// True while the shell should declare the `update-poll` timer (`Checking` / `Downloading`).
+pub fn update_needs_poll(st: UpdateState) -> bool {
+    st.phase == .Checking || st.phase == .Downloading
+}
+
+/// Outcome of [[update_handle_click]]: the pure decision and the status text to apply (empty
+/// means leave the current status unchanged).
+@derive(Eq, Show)
+pub struct UpdateClickResult {
+    pub decision: UpdateClick
+    pub status: str
+}
+
+/// Handles a toolbar update click: modified blocks with [[STATUS_SAVE_FIRST]]; otherwise an
+/// `Available` update moves to `Downloading` + `pending = true` with [[STATUS_DOWNLOADING]];
+/// other phases ignore the click (state unchanged, status empty).
+pub fn update_handle_click(mut st: UpdateState, modified: bool) -> UpdateClickResult {
+    let available = st.phase == .Available
+    let decision = update_click_decision(UpdateClickState { modified, available })
+    match decision {
+        .SaveFirst => UpdateClickResult {
+            decision,
+            status: STATUS_SAVE_FIRST.clone(),
+        },
+        .Start => {
+            st.phase = .Downloading
+            st.pending = true
+            UpdateClickResult {
+                decision,
+                status: STATUS_DOWNLOADING.clone(),
+            }
+        }
+        .Ignore => UpdateClickResult { decision, status: "" },
+    }
+}
+
+priv fn upd_clear_info(mut st: UpdateState) {
+    st.version = ""
+    st.asset_url = ""
+    st.sha256 = ""
+    st.size = 0u64
+    st.page_url = ""
+    st.pending = false
+}
+
+/// Relaunch context captured by the old instance before quitting (PLAN section 5).
+@derive(Eq, Show)
+pub struct UpdateApplyContext {
+    /// Open file path (empty when no document); resolved via `UpdateSys.full_path`.
+    pub file_path: str = ""
+    pub fullscreen: bool = false
+    /// Host window handle (`Runner.window_handle(ui.app.MAIN)`); 0 skips `placement_get`.
+    pub hwnd: u64 = 0u64
+}
+
+/// Spawns the downloaded update helper detached with
+/// `--apply-update <current_exe> <pid> [--reopen <abs>] [--window x,y,w,h,max | --fullscreen]
+/// [--page <url>]`. Returns false without spawning when the state lacks a valid version/digest,
+/// local appdata/current exe/pid is unavailable, or `UpdateSys.spawn` fails. When `fullscreen`
+/// is set the window placement is neither queried nor passed.
+pub fn spawn_update_helper(st: UpdateState, ctx: UpdateApplyContext) -> bool needs { UpdateSys } {
+    if !is_valid_sha256(st.sha256) { return false }
+    if update_file_name(st.version).is_empty() { return false }
+    let local = UpdateSys.local_appdata()
+    let dir = updates_dir(local)
+    if dir.is_empty() { return false }
+    let helper_exe = update_dest_path(dir, st.version)
+    if helper_exe.is_empty() { return false }
+    let current_exe = UpdateSys.exe_path()
+    if current_exe.is_empty() { return false }
+    let pid = UpdateSys.pid()
+    if pid == 0u32 { return false }
+    let reopen = if ctx.file_path.is_empty() {
+        ""
+    } else {
+        let resolved = UpdateSys.full_path(ctx.file_path)
+        if resolved.is_empty() { return false }
+        resolved
+    }
+    let window: Option<WindowPlacement> = if ctx.fullscreen || ctx.hwnd == 0u64 {
+        .None
+    } else {
+        match UpdateSys.placement_get(ctx.hwnd) {
+            .Some(p) => .Some(WindowPlacement { x: p.x, y: p.y, w: p.w, h: p.h, max: p.max }),
+            .None => .None,
+        }
+    }
+    let page_url = if is_valid_page_url(st.page_url) { st.page_url.clone() } else { "" }
+    let ha = HelperArgs {
+        current_exe,
+        pid,
+        reopen,
+        window,
+        fullscreen: ctx.fullscreen,
+        page_url,
+    }
+    let args = build_helper_args(ha)
+    UpdateSys.spawn(helper_exe, args, true)
+}
+
+/// Effects for the Runner loop after one non-blocking [[update_pump]] turn.
+@derive(Eq, Show)
+pub struct UpdateTick {
+    /// Phase/button/status changed: the caller should `r.invalidate(ui.app.MAIN)`.
+    pub changed: bool
+    /// Helper spawned successfully: the caller should `r.request_quit()`.
+    pub quit: bool
+    /// Status text to assign when non-empty; empty leaves the current status unchanged.
+    pub status: str
+}
+
+/// Non-blocking pump, called from the Runner loop body every turn:
+/// 1. Drains every available [[UpdateRes]]; results whose `gen != st.gen` are ignored (they do
+///    not clear `busy`). A matching Check result adopts `Available` (valid digest) or silent
+///    `Idle`; a matching Download result spawns the helper on `.Ok`, or returns to `Available`
+///    with [[STATUS_SPAWN_FAILED]], [[STATUS_VERIFY_FAILED]] or [[STATUS_DOWNLOAD_FAILED]]
+///    (`.Cancelled` is treated as a download failure; in practice it only occurs during quit).
+/// 2. If `pending && !busy`, clears `pending`, bumps `gen`, and `try_send`s the Download request.
+///    A successful send sets `busy`; a failed send returns to `Available` with
+///    [[STATUS_DOWNLOAD_FAILED]].
+pub fn update_pump(
+    mut st: UpdateState,
+    req_ch: std.sync.Channel<UpdateReq>,
+    res_ch: std.sync.Channel<UpdateRes>,
+    ctx: UpdateApplyContext,
+) -> UpdateTick needs { UpdateSys } {
+    let changed = false
+    let quit = false
+    let status = ""
+    loop {
+        let got = res_ch.try_recv()
+        let res = match got {
+            .Ok(v) => v,
+            .Err(_) => break,
+        };
+        match res {
+            .Checked { gen, info } => {
+                if gen != st.gen || st.phase != .Checking { continue }
+                st.busy = false
+                match info {
+                    .Some(inf) => {
+                        if is_valid_sha256(inf.sha256) {
+                            st.phase = .Available
+                            st.version = inf.version
+                            st.asset_url = inf.asset_url
+                            st.sha256 = inf.sha256
+                            st.size = inf.size
+                            st.page_url = inf.page_url
+                            st.pending = false
+                            changed = true
+                        } else {
+                            upd_clear_info(mut st)
+                            st.phase = .Idle
+                            changed = true
+                        }
+                    }
+                    .None => {
+                        upd_clear_info(mut st)
+                        st.phase = .Idle
+                        changed = true
+                    }
+                }
+            }
+            .Downloaded { gen, status: dstatus } => {
+                if gen != st.gen || st.phase != .Downloading { continue }
+                st.busy = false
+                match dstatus {
+                    .Ok => {
+                        st.pending = false
+                        if spawn_update_helper(st, ctx) {
+                            quit = true
+                        } else {
+                            st.phase = .Available
+                            status = STATUS_SPAWN_FAILED.clone()
+                            changed = true
+                        }
+                    }
+                    .VerifyFailed => {
+                        st.phase = .Available
+                        st.pending = false
+                        status = STATUS_VERIFY_FAILED.clone()
+                        changed = true
+                    }
+                    .Failed | .Cancelled => {
+                        st.phase = .Available
+                        st.pending = false
+                        status = STATUS_DOWNLOAD_FAILED.clone()
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    if st.pending && !st.busy && st.phase == .Downloading {
+        st.pending = false
+        st.gen += 1u64
+        let req = UpdateReq.Download {
+            url: st.asset_url.clone(),
+            sha256: st.sha256.clone(),
+            version: st.version.clone(),
+            gen: st.gen,
+        }
+        match req_ch.try_send(req) {
+            .Ok(_) => {
+                st.busy = true
+            }
+            .Err(_) => {
+                st.phase = .Available
+                st.busy = false
+                status = STATUS_DOWNLOAD_FAILED.clone()
+                changed = true
+            }
+        }
+    }
+    UpdateTick { changed, quit, status }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helper mode (`imgv.exe --apply-update ...`, PLAN section 5).
+// ---------------------------------------------------------------------------------------------
+
+/// Helper-mode exit codes returned by [[run_helper]].
+pub const HELPER_EXIT_OK: u8 = 0u8
+/// Bad/missing/unknown helper arguments; nothing was touched.
+pub const HELPER_EXIT_BAD_ARGS: u8 = 2u8
+/// The old instance did not exit (timeout) or its state could not be determined; the update was
+/// not staged and no second instance was started.
+pub const HELPER_EXIT_WAIT_FAILED: u8 = 3u8
+/// Staging `<old_exe>.new` failed; the old exe was untouched and relaunched (unless that failed).
+pub const HELPER_EXIT_STAGE_FAILED: u8 = 4u8
+/// Atomic replacement of `<old_exe>` failed; the old exe was intact and relaunched (unless that
+/// failed).
+pub const HELPER_EXIT_REPLACE_FAILED: u8 = 5u8
+/// The updated exe could not be started (or the old exe could not be relaunched after a
+/// failure); the error box tells the user to launch imgv manually.
+pub const HELPER_EXIT_RELAUNCH_FAILED: u8 = 6u8
+
+/// Windowless update helper mode, called from the top of `run_app` before opening any window or
+/// parsing normal arguments. `args` is `std.os.args()` including the leading `--apply-update`.
+///
+/// Flow: validate args purely (bad -> [[HELPER_EXIT_BAD_ARGS]] without any side effects); wait for
+/// the old pid (timeout or wait error -> error box, no stage/replace/spawn, exit
+/// [[HELPER_EXIT_WAIT_FAILED]]); stage, replace, relaunch `<old_exe>` with only the viewer
+/// relaunch flags (never `--apply-update`/pid/`--page`). Stage/replace failure shows the error
+/// box and relaunches the old exe; if relaunching fails the restart-failed box is shown.
+pub fn run_helper(args: [str]) -> u8 needs { UpdateSys } {
+    let ha = match parse_helper_args(args) {
+        .Some(v) => v,
+        .None => return HELPER_EXIT_BAD_ARGS,
+    };
+    let old_exe = ha.current_exe
+    let page_url = ha.page_url
+    let relaunch_args = build_relaunch_args(RelaunchArgs {
+        reopen: ha.reopen,
+        window: ha.window,
+        fullscreen: ha.fullscreen,
+    })
+    match UpdateSys.wait_pid(ha.pid, UPDATE_HELPER_WAIT_MS.to_u64()) {
+        .Exited => {}
+        .Timeout | .Error => {
+            UpdateSys.error_box(helper_error_text(false), page_url)
+            return HELPER_EXIT_WAIT_FAILED
+        }
+    }
+    if !UpdateSys.stage_self(old_exe, UPDATE_REPLACE_RETRY_MS.to_u64()) {
+        UpdateSys.error_box(helper_error_text(false), page_url)
+        if !UpdateSys.spawn(old_exe, relaunch_args, false) {
+            UpdateSys.error_box(helper_error_text(true), page_url)
+            return HELPER_EXIT_RELAUNCH_FAILED
+        }
+        return HELPER_EXIT_STAGE_FAILED
+    }
+    if !UpdateSys.replace_exe(old_exe, UPDATE_REPLACE_RETRY_MS.to_u64()) {
+        UpdateSys.error_box(helper_error_text(false), page_url)
+        if !UpdateSys.spawn(old_exe, relaunch_args, false) {
+            UpdateSys.error_box(helper_error_text(true), page_url)
+            return HELPER_EXIT_RELAUNCH_FAILED
+        }
+        return HELPER_EXIT_REPLACE_FAILED
+    }
+    if !UpdateSys.spawn(old_exe, relaunch_args, false) {
+        UpdateSys.error_box(helper_error_text(true), page_url)
+        return HELPER_EXIT_RELAUNCH_FAILED
+    }
+    HELPER_EXIT_OK
+}

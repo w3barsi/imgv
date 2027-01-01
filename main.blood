@@ -5,7 +5,7 @@
 namespace imgv
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, windesk.Host.Live, windesk.DesktopSys, imgv.Wic } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, windesk.Host.Live, windesk.DesktopSys, imgv.Wic, imgv.UpdRaw, imgv.UpdateSys.Live } {
         imgv.run_app()
     }
 }

@@ -1,0 +1,788 @@
+/// Windows update shim binding (`UpdateSys`): networking/download via WinHTTP + BCrypt,
+/// local path/process/window helpers for the update helper, and a scriptable in-memory fake
+/// (`UpdateSys.Memory` + `MemoryUpdateCtrl`) for tests.
+///
+/// The C implementation is `win/update.c`. Its return codes are:
+/// `0` ok, `1` cancelled, `2` network/TLS/timeout, `3` HTTP status is not 200,
+/// `4` response too large / buffer too small, `5` local I/O failure (file, hash, process),
+/// `6` SHA-256 checksum mismatch, `7` invalid argument / URL / path.
+namespace imgv
+
+/// Maximum UTF-8 byte length of a path returned by the Windows path helpers (Windows paths
+/// are at most 32767 UTF-16 code units, which UTF-8 encodes in at most four bytes each).
+pub const UPDATE_PATH_BUF_CAP: u64 = 131072u64
+
+/// Maximum encoded byte length accepted for `spawn` arguments by the C shim.
+pub const UPDATE_MAX_SPAWN_ARGS_BYTES: u64 = 1048576u64
+
+/// Outcome of `UpdateSys.http_get`.
+@derive(Eq, Show)
+pub enum HttpGetResult {
+    Ok(Vec<u8>)
+    Cancelled
+    Network
+    HttpStatus
+    TooLarge
+    Invalid
+}
+
+/// Outcome of `UpdateSys.download`. `.ChecksumMismatch` is distinct from `.Io` /
+/// `.Network` / `.HttpStatus` / `.TooLarge` so the UI can show the verification failure text.
+@derive(Eq, Show, Copy)
+pub enum DownloadResult {
+    Ok,
+    Cancelled,
+    Network,
+    HttpStatus,
+    TooLarge,
+    Io,
+    ChecksumMismatch,
+    Invalid,
+}
+
+/// Window normal rect and maximized flag captured/restored across an update relaunch.
+@derive(Eq, Show, Copy)
+pub struct Placement {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub max: bool
+}
+
+/// Outcome of waiting for the old process to exit.
+@derive(Eq, Show, Copy)
+pub enum WaitOutcome {
+    Exited,
+    Timeout,
+    Error,
+}
+
+/// Low-level C ABI of `win/update.c`. `shareable`: all state is per-call except the run's
+/// cancel context handle, so worker threads may call it concurrently.
+///
+/// `headers` is a UTF-8 block of LF-separated `Name: value` header lines (embedded CR, NUL,
+/// other control bytes and non-ASCII bytes are rejected; names must be RFC 7230 tokens).
+/// `args` is a sequence of NUL-terminated UTF-8 arguments (excluding argv[0]); the C shim
+/// applies Windows argv quoting. `out_len` is written on success.
+pub shareable extern service UpdRaw {
+    fn cancel_new() -> u64 = "imgv_upd_cancel_new"
+    fn cancel_signal(handle: u64) = "imgv_upd_cancel_signal"
+    fn cancel_free(handle: u64) = "imgv_upd_cancel_free"
+    fn http_get(url: [u8], headers: [u8], mut out_buf: [u8], mut out_len: u64, cancel: u64) -> i32 = "imgv_upd_http_get"
+    fn download(url: [u8], dest: [u8], sha256: [u8], max_bytes: u64, cancel: u64) -> i32 = "imgv_upd_download"
+    fn local_appdata(mut out_buf: [u8], mut out_len: u64) -> i32 = "imgv_upd_local_appdata"
+    fn exe_path(mut out_buf: [u8], mut out_len: u64) -> i32 = "imgv_upd_exe_path"
+    fn full_path(in: [u8], mut out_buf: [u8], mut out_len: u64) -> i32 = "imgv_upd_full_path"
+    fn pid() -> u32 = "imgv_upd_pid"
+    fn spawn(exe: [u8], args: [u8], detach: u32) -> i32 = "imgv_upd_spawn"
+    fn wait_pid(pid: u32, timeout_ms: u64) -> i32 = "imgv_upd_wait_pid"
+    fn stage_self(old_exe: [u8], timeout_ms: u64) -> i32 = "imgv_upd_stage_self"
+    fn replace_exe(old_exe: [u8], timeout_ms: u64) -> i32 = "imgv_upd_replace_exe"
+    fn window_placement_get(
+        hwnd: u64,
+        mut x: i32,
+        mut y: i32,
+        mut w: i32,
+        mut h: i32,
+        mut max: u32,
+    ) -> i32 = "imgv_upd_window_placement_get"
+    fn window_placement_apply(hwnd: u64, x: i32, y: i32, w: i32, h: i32, max: u32) -> i32 =
+        "imgv_upd_window_placement_apply"
+    fn error(text: [u8], page_url: [u8]) -> i32 = "imgv_upd_error"
+}
+
+/// Capability-gated update platform service. Wire `UpdateSys.Live` (with `UpdRaw`) in the app
+/// and `provide { imgv.UpdateSys.Memory }` in tests (that installs both `UpdateSys` and
+/// `MemoryUpdateCtrl`; `UpdateSys = UpdateSys.Memory` alone provides only `UpdateSys`).
+pub service UpdateSys {
+    /// Creates a per-run cancel context; returns 0 on failure.
+    fn cancel_new() -> u64
+    /// Signals cancellation and aborts in-flight async requests promptly.
+    fn cancel_signal(handle: u64)
+    /// Releases a cancel context after the update worker has joined.
+    fn cancel_free(handle: u64)
+    /// HTTPS GET capped at `max_bytes`, cancelled through `cancel` (0 = not cancellable).
+    fn http_get(url: str, max_bytes: u64, cancel: u64) -> HttpGetResult
+    /// Streams an HTTPS URL to `dest` via `dest.part`, verifies lowercase 64-hex `sha256`,
+    /// then atomically replaces `dest`. Removes `.part` on any failure/mismatch/cancel.
+    fn download(url: str, dest: str, sha256: str, max_bytes: u64, cancel: u64) -> DownloadResult
+    /// `%LOCALAPPDATA%` from `SHGetKnownFolderPath(FOLDERID_LocalAppData)`, or "" on failure.
+    fn local_appdata() -> str
+    /// Absolute path of the running executable, or "" on failure.
+    fn exe_path() -> str
+    /// `GetFullPathNameW` absolute path, or "" on failure.
+    fn full_path(path: str) -> str
+    /// Current process id.
+    fn pid() -> u32
+    /// Starts `exe` with `args` (argv excluding argv[0], properly quoted for Windows). With
+    /// `detach` the child gets no window and its own process group; handles are not inherited.
+    fn spawn(exe: str, args: [str], detach: bool) -> bool
+    /// Waits up to `timeout_ms` for `pid`; an already-gone process returns `.Exited`.
+    fn wait_pid(pid: u32, timeout_ms: u64) -> WaitOutcome
+    /// Copies the running executable to `<old_exe>.new` (overwriting stale `.new`) with retries
+    /// on access/sharing violations until `timeout_ms`.
+    fn stage_self(old_exe: str, timeout_ms: u64) -> bool
+    /// Atomically replaces `old_exe` with `<old_exe>.new` (same-volume move, retries on
+    /// access/sharing violations until `timeout_ms`); deletes `.new` on failure.
+    fn replace_exe(old_exe: str, timeout_ms: u64) -> bool
+    /// Captures the normal rect and maximized state of the window (`.None` for hwnd 0/invalid).
+    fn placement_get(hwnd: u64) -> Option<Placement>
+    /// Applies the normal rect and show state (normal or maximized) to the window.
+    fn placement_apply(hwnd: u64, placement: Placement) -> bool
+    /// Shows the helper Yes/No warning box; opens `page_url` on Yes only when it passes the
+    /// release page URL policy.
+    fn error_box(text: str, page_url: str)
+}
+
+priv fn live_headers() -> str {
+    let raw = std.bytes.Bytes.with_capacity(256u64)
+    raw.push_str("User-Agent: imgv/")
+    raw.push_str(APP_VERSION)
+    raw.push_str("\nAccept: application/vnd.github+json\nX-GitHub-Api-Version: 2022-11-28")
+    raw.to_str() ?? "User-Agent: imgv"
+}
+
+priv fn live_path_from_buf(mut raw: std.bytes.Bytes, n: u64) -> str {
+    if n == 0u64 || n > UPDATE_PATH_BUF_CAP {
+        return ""
+    }
+    raw.truncate(n)
+    raw.to_str() ?? ""
+}
+
+/// Live Windows provider for `UpdateSys`. Requires `UpdRaw`.
+pub layer UpdateSys.Live: UpdateSys needs { UpdRaw } {
+    fn cancel_new() -> u64 {
+        UpdRaw.cancel_new()
+    }
+
+    fn cancel_signal(handle: u64) {
+        UpdRaw.cancel_signal(handle)
+    }
+
+    fn cancel_free(handle: u64) {
+        UpdRaw.cancel_free(handle)
+    }
+
+    fn http_get(url: str, max_bytes: u64, cancel: u64) -> HttpGetResult {
+        if max_bytes == 0u64 {
+            return .Invalid
+        }
+        let headers: str = live_headers()
+        let raw = std.bytes.Bytes.zeroed(max_bytes)
+        let out: [u8] = raw.slice_mut(0u64, max_bytes)
+        let n: u64 = 0u64
+        let rc: i32 = UpdRaw.http_get(url, headers, mut out, mut n, cancel)
+        if rc == 0i32 {
+            if n > max_bytes {
+                return .TooLarge
+            }
+            raw.truncate(n)
+            let body: Vec<u8> = raw.into_vec()
+            .Ok(body)
+        } else if rc == 1i32 {
+            .Cancelled
+        } else if rc == 2i32 {
+            .Network
+        } else if rc == 3i32 {
+            .HttpStatus
+        } else if rc == 4i32 {
+            .TooLarge
+        } else {
+            .Invalid
+        }
+    }
+
+    fn download(url: str, dest: str, sha256: str, max_bytes: u64, cancel: u64) -> DownloadResult {
+        let rc: i32 = UpdRaw.download(url, dest, sha256, max_bytes, cancel)
+        if rc == 0i32 {
+            .Ok
+        } else if rc == 1i32 {
+            .Cancelled
+        } else if rc == 2i32 {
+            .Network
+        } else if rc == 3i32 {
+            .HttpStatus
+        } else if rc == 4i32 {
+            .TooLarge
+        } else if rc == 5i32 {
+            .Io
+        } else if rc == 6i32 {
+            .ChecksumMismatch
+        } else {
+            .Invalid
+        }
+    }
+
+    fn local_appdata() -> str {
+        let raw = std.bytes.Bytes.zeroed(UPDATE_PATH_BUF_CAP)
+        let out: [u8] = raw.slice_mut(0u64, UPDATE_PATH_BUF_CAP)
+        let n: u64 = 0u64
+        let rc: i32 = UpdRaw.local_appdata(mut out, mut n)
+        if rc != 0i32 {
+            return ""
+        }
+        live_path_from_buf(mut raw, n)
+    }
+
+    fn exe_path() -> str {
+        let raw = std.bytes.Bytes.zeroed(UPDATE_PATH_BUF_CAP)
+        let out: [u8] = raw.slice_mut(0u64, UPDATE_PATH_BUF_CAP)
+        let n: u64 = 0u64
+        let rc: i32 = UpdRaw.exe_path(mut out, mut n)
+        if rc != 0i32 {
+            return ""
+        }
+        live_path_from_buf(mut raw, n)
+    }
+
+    fn full_path(path: str) -> str {
+        if path.is_empty() {
+            return ""
+        }
+        let raw = std.bytes.Bytes.zeroed(UPDATE_PATH_BUF_CAP)
+        let out: [u8] = raw.slice_mut(0u64, UPDATE_PATH_BUF_CAP)
+        let n: u64 = 0u64
+        let rc: i32 = UpdRaw.full_path(path, mut out, mut n)
+        if rc != 0i32 {
+            return ""
+        }
+        live_path_from_buf(mut raw, n)
+    }
+
+    fn pid() -> u32 {
+        UpdRaw.pid()
+    }
+
+    fn spawn(exe: str, args: [str], detach: bool) -> bool {
+        let total: u64 = 0u64
+        for i in 0..args.len() {
+            let arg: str = args[i]
+            if arg.len() + 1u64 > UPDATE_MAX_SPAWN_ARGS_BYTES - total {
+                return false
+            }
+            let bytes: [u8] = arg
+            if std.bytes.find_byte_opt(bytes, 0u8) is .Some(_) {
+                return false
+            }
+            total += arg.len() + 1u64
+        }
+        let encoded = std.bytes.Bytes.with_capacity(total)
+        for i in 0..args.len() {
+            encoded.push_str(args[i])
+            encoded.push_byte(0u8)
+        }
+        let flag: u32 = if detach { 1u32 } else { 0u32 }
+        let encoded_view: [u8] = encoded.view_of()
+        UpdRaw.spawn(exe, encoded_view, flag) == 0i32
+    }
+
+    fn wait_pid(pid: u32, timeout_ms: u64) -> WaitOutcome {
+        let rc: i32 = UpdRaw.wait_pid(pid, timeout_ms)
+        if rc == 0i32 {
+            .Exited
+        } else if rc == 1i32 {
+            .Timeout
+        } else {
+            .Error
+        }
+    }
+
+    fn stage_self(old_exe: str, timeout_ms: u64) -> bool {
+        UpdRaw.stage_self(old_exe, timeout_ms) == 0i32
+    }
+
+    fn replace_exe(old_exe: str, timeout_ms: u64) -> bool {
+        UpdRaw.replace_exe(old_exe, timeout_ms) == 0i32
+    }
+
+    fn placement_get(hwnd: u64) -> Option<Placement> {
+        if hwnd == 0u64 {
+            return .None
+        }
+        let x: i32 = 0i32
+        let y: i32 = 0i32
+        let w: i32 = 0i32
+        let h: i32 = 0i32
+        let maxv: u32 = 0u32
+        let rc: i32 = UpdRaw.window_placement_get(hwnd, mut x, mut y, mut w, mut h, mut maxv)
+        if rc != 0i32 || w <= 0i32 || h <= 0i32 {
+            return .None
+        }
+        .Some(Placement { x, y, w, h, max: maxv != 0u32 })
+    }
+
+    fn placement_apply(hwnd: u64, placement: Placement) -> bool {
+        let maxv: u32 = if placement.max { 1u32 } else { 0u32 }
+        UpdRaw.window_placement_apply(
+            hwnd, placement.x, placement.y, placement.w, placement.h, maxv
+        ) == 0i32
+    }
+
+    fn error_box(text: str, page_url: str) {
+        let _ = UpdRaw.error(text, page_url)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scriptable in-memory fake for orchestration tests.
+// ---------------------------------------------------------------------------------------------
+
+/// Recorded `http_get` call.
+@derive(Eq, Show)
+pub struct HttpGetCall {
+    pub url: str
+    pub max_bytes: u64
+    pub cancel: u64
+}
+
+/// Recorded `download` call.
+@derive(Eq, Show)
+pub struct DownloadCall {
+    pub url: str
+    pub dest: str
+    pub sha256: str
+    pub max_bytes: u64
+    pub cancel: u64
+}
+
+/// Recorded `spawn` call.
+@derive(Eq, Show)
+pub struct SpawnCall {
+    pub exe: str
+    pub args: Vec<str>
+    pub detach: bool
+}
+
+/// Recorded `wait_pid` call.
+@derive(Eq, Show, Copy)
+pub struct WaitPidCall {
+    pub pid: u32
+    pub timeout_ms: u64
+}
+
+/// Recorded `stage_self` / `replace_exe` call.
+@derive(Eq, Show)
+pub struct PathTimeoutCall {
+    pub old_exe: str
+    pub timeout_ms: u64
+}
+
+/// Recorded `placement_apply` call.
+@derive(Eq, Show, Copy)
+pub struct PlacementApplyCall {
+    pub hwnd: u64
+    pub placement: Placement
+}
+
+/// Recorded `error_box` call.
+@derive(Eq, Show)
+pub struct ErrorBoxCall {
+    pub text: str
+    pub page_url: str
+}
+
+priv struct MemoryUpdateState {
+    priv http_get_replies: Vec<HttpGetResult>,
+    priv download_replies: Vec<DownloadResult>,
+    priv local_appdata: str,
+    priv exe_path: str,
+    priv pid: u32,
+    priv full_path_replies: Vec<str>,
+    priv spawn_replies: Vec<bool>,
+    priv wait_pid_replies: Vec<WaitOutcome>,
+    priv stage_self_replies: Vec<bool>,
+    priv replace_exe_replies: Vec<bool>,
+    priv placement: Option<Placement>,
+    priv placement_get_replies: Vec<Option<Placement>>,
+    priv placement_apply_replies: Vec<bool>,
+    priv next_cancel: u64,
+    priv created_cancels: Vec<u64>,
+    priv signaled_cancels: Vec<u64>,
+    priv freed_cancels: Vec<u64>,
+    priv http_get_calls: Vec<HttpGetCall>,
+    priv download_calls: Vec<DownloadCall>,
+    priv local_appdata_calls: u64,
+    priv exe_path_calls: u64,
+    priv full_path_calls: Vec<str>,
+    priv pid_calls: u64,
+    priv spawn_calls: Vec<SpawnCall>,
+    priv wait_pid_calls: Vec<WaitPidCall>,
+    priv stage_self_calls: Vec<PathTimeoutCall>,
+    priv replace_exe_calls: Vec<PathTimeoutCall>,
+    priv placement_get_calls: Vec<u64>,
+    priv placement_apply_calls: Vec<PlacementApplyCall>,
+    priv error_box_calls: Vec<ErrorBoxCall>,
+}
+
+priv fn empty_memory_update_state() -> MemoryUpdateState {
+    MemoryUpdateState {
+        http_get_replies: [],
+        download_replies: [],
+        local_appdata: "C:\\MemLocalAppData",
+        exe_path: "C:\\MemPrograms\\imgv\\imgv.exe",
+        pid: 4242u32,
+        full_path_replies: [],
+        spawn_replies: [],
+        wait_pid_replies: [],
+        stage_self_replies: [],
+        replace_exe_replies: [],
+        placement: .None,
+        placement_get_replies: [],
+        placement_apply_replies: [],
+        next_cancel: 1u64,
+        created_cancels: [],
+        signaled_cancels: [],
+        freed_cancels: [],
+        http_get_calls: [],
+        download_calls: [],
+        local_appdata_calls: 0u64,
+        exe_path_calls: 0u64,
+        full_path_calls: [],
+        pid_calls: 0u64,
+        spawn_calls: [],
+        wait_pid_calls: [],
+        stage_self_calls: [],
+        replace_exe_calls: [],
+        placement_get_calls: [],
+        placement_apply_calls: [],
+        error_box_calls: [],
+    }
+}
+
+/// Control and inspection handle paired with `UpdateSys.Memory`.
+///
+/// Each queue is FIFO; unqueued calls use documented defaults: `http_get` -> `.Ok([])`,
+/// `download` -> `.Ok`, `spawn`/`stage_self`/`replace_exe`/`placement_apply` -> true,
+/// `wait_pid` -> `.Exited`, `full_path` -> its input, `placement_get` -> last applied
+/// placement, `local_appdata` -> `C:\MemLocalAppData`, `exe_path` ->
+/// `C:\MemPrograms\imgv\imgv.exe`, `pid` -> 4242. `placement_apply` updates the round-trip
+/// placement only when its scripted result is true.
+pub service MemoryUpdateCtrl {
+    /// Queues the next `http_get` reply.
+    fn push_http_get_reply(reply: HttpGetResult)
+    /// Queues the next `download` reply.
+    fn push_download_reply(reply: DownloadResult)
+    /// Sets the value returned by `local_appdata`.
+    fn set_local_appdata(value: str)
+    /// Sets the value returned by `exe_path`.
+    fn set_exe_path(value: str)
+    /// Sets the value returned by `pid`.
+    fn set_pid(value: u32)
+    /// Queues the next `full_path` reply.
+    fn push_full_path_reply(value: str)
+    /// Queues the next `spawn` result.
+    fn push_spawn_reply(ok: bool)
+    /// Queues the next `wait_pid` outcome.
+    fn push_wait_pid_reply(outcome: WaitOutcome)
+    /// Queues the next `stage_self` result.
+    fn push_stage_self_reply(ok: bool)
+    /// Queues the next `replace_exe` result.
+    fn push_replace_exe_reply(ok: bool)
+    /// Sets the round-trip placement returned by `placement_get` (and applied by `placement_apply`).
+    fn set_placement(placement: Option<Placement>)
+    /// Queues the next `placement_get` reply.
+    fn push_placement_get_reply(placement: Option<Placement>)
+    /// Queues the next `placement_apply` result.
+    fn push_placement_apply_reply(ok: bool)
+    /// Handles returned by `cancel_new` in order.
+    fn created_cancels() -> Vec<u64>
+    /// Handles passed to `cancel_signal` in order.
+    fn signaled_cancels() -> Vec<u64>
+    /// Handles passed to `cancel_free` in order.
+    fn freed_cancels() -> Vec<u64>
+    /// All recorded `http_get` calls.
+    fn http_get_calls() -> Vec<HttpGetCall>
+    /// All recorded `download` calls.
+    fn download_calls() -> Vec<DownloadCall>
+    /// Number of `local_appdata` calls recorded.
+    fn local_appdata_calls() -> u64
+    /// Number of `exe_path` calls recorded.
+    fn exe_path_calls() -> u64
+    /// Inputs passed to `full_path` in order.
+    fn full_path_calls() -> Vec<str>
+    /// Number of `pid` calls recorded.
+    fn pid_calls() -> u64
+    /// All recorded `spawn` calls.
+    fn spawn_calls() -> Vec<SpawnCall>
+    /// All recorded `wait_pid` calls.
+    fn wait_pid_calls() -> Vec<WaitPidCall>
+    /// All recorded `stage_self` calls.
+    fn stage_self_calls() -> Vec<PathTimeoutCall>
+    /// All recorded `replace_exe` calls.
+    fn replace_exe_calls() -> Vec<PathTimeoutCall>
+    /// HWNDs passed to `placement_get` in order.
+    fn placement_get_calls() -> Vec<u64>
+    /// All recorded `placement_apply` calls.
+    fn placement_apply_calls() -> Vec<PlacementApplyCall>
+    /// All recorded `error_box` calls.
+    fn error_box_calls() -> Vec<ErrorBoxCall>
+    /// Current round-trip placement (last successfully applied or set value).
+    fn current_placement() -> Option<Placement>
+    /// Clears all queued replies, config, and recorded calls.
+    fn reset()
+}
+
+/// Pure, deterministic `UpdateSys` layer for unit tests.
+pub layer UpdateSys.Memory: UpdateSys, MemoryUpdateCtrl {
+    let state: Shared<Mutex<MemoryUpdateState>> = Shared.new_mutex(empty_memory_update_state())
+
+    fn push_http_get_reply(reply: HttpGetResult) {
+        state.with_mutex { mut st => st.http_get_replies.push(reply.clone()) }
+    }
+
+    fn push_download_reply(reply: DownloadResult) {
+        state.with_mutex { mut st => st.download_replies.push(reply) }
+    }
+
+    fn set_local_appdata(value: str) {
+        state.with_mutex { mut st => st.local_appdata = value.clone() }
+    }
+
+    fn set_exe_path(value: str) {
+        state.with_mutex { mut st => st.exe_path = value.clone() }
+    }
+
+    fn set_pid(value: u32) {
+        state.with_mutex { mut st => st.pid = value }
+    }
+
+    fn push_full_path_reply(value: str) {
+        state.with_mutex { mut st => st.full_path_replies.push(value.clone()) }
+    }
+
+    fn push_spawn_reply(ok: bool) {
+        state.with_mutex { mut st => st.spawn_replies.push(ok) }
+    }
+
+    fn push_wait_pid_reply(outcome: WaitOutcome) {
+        state.with_mutex { mut st => st.wait_pid_replies.push(outcome) }
+    }
+
+    fn push_stage_self_reply(ok: bool) {
+        state.with_mutex { mut st => st.stage_self_replies.push(ok) }
+    }
+
+    fn push_replace_exe_reply(ok: bool) {
+        state.with_mutex { mut st => st.replace_exe_replies.push(ok) }
+    }
+
+    fn set_placement(placement: Option<Placement>) {
+        state.with_mutex { mut st => st.placement = placement }
+    }
+
+    fn push_placement_get_reply(placement: Option<Placement>) {
+        state.with_mutex { mut st => st.placement_get_replies.push(placement) }
+    }
+
+    fn push_placement_apply_reply(ok: bool) {
+        state.with_mutex { mut st => st.placement_apply_replies.push(ok) }
+    }
+
+    fn created_cancels() -> Vec<u64> {
+        state.with_mutex { mut st => st.created_cancels.clone() }
+    }
+
+    fn signaled_cancels() -> Vec<u64> {
+        state.with_mutex { mut st => st.signaled_cancels.clone() }
+    }
+
+    fn freed_cancels() -> Vec<u64> {
+        state.with_mutex { mut st => st.freed_cancels.clone() }
+    }
+
+    fn http_get_calls() -> Vec<HttpGetCall> {
+        state.with_mutex { mut st => st.http_get_calls.clone() }
+    }
+
+    fn download_calls() -> Vec<DownloadCall> {
+        state.with_mutex { mut st => st.download_calls.clone() }
+    }
+
+    fn local_appdata_calls() -> u64 {
+        state.with_mutex { mut st => st.local_appdata_calls }
+    }
+
+    fn exe_path_calls() -> u64 {
+        state.with_mutex { mut st => st.exe_path_calls }
+    }
+
+    fn full_path_calls() -> Vec<str> {
+        state.with_mutex { mut st => st.full_path_calls.clone() }
+    }
+
+    fn pid_calls() -> u64 {
+        state.with_mutex { mut st => st.pid_calls }
+    }
+
+    fn spawn_calls() -> Vec<SpawnCall> {
+        state.with_mutex { mut st => st.spawn_calls.clone() }
+    }
+
+    fn wait_pid_calls() -> Vec<WaitPidCall> {
+        state.with_mutex { mut st => st.wait_pid_calls.clone() }
+    }
+
+    fn stage_self_calls() -> Vec<PathTimeoutCall> {
+        state.with_mutex { mut st => st.stage_self_calls.clone() }
+    }
+
+    fn replace_exe_calls() -> Vec<PathTimeoutCall> {
+        state.with_mutex { mut st => st.replace_exe_calls.clone() }
+    }
+
+    fn placement_get_calls() -> Vec<u64> {
+        state.with_mutex { mut st => st.placement_get_calls.clone() }
+    }
+
+    fn placement_apply_calls() -> Vec<PlacementApplyCall> {
+        state.with_mutex { mut st => st.placement_apply_calls.clone() }
+    }
+
+    fn error_box_calls() -> Vec<ErrorBoxCall> {
+        state.with_mutex { mut st => st.error_box_calls.clone() }
+    }
+
+    fn current_placement() -> Option<Placement> {
+        state.with_mutex { mut st => st.placement }
+    }
+
+    fn reset() {
+        state.with_mutex { mut st => st = empty_memory_update_state() }
+    }
+
+    fn cancel_new() -> u64 {
+        state.with_mutex { mut st =>
+            let handle = st.next_cancel
+            st.next_cancel += 1u64
+            st.created_cancels.push(handle)
+            handle
+        }
+    }
+
+    fn cancel_signal(handle: u64) {
+        state.with_mutex { mut st => st.signaled_cancels.push(handle) }
+    }
+
+    fn cancel_free(handle: u64) {
+        state.with_mutex { mut st => st.freed_cancels.push(handle) }
+    }
+
+    fn http_get(url: str, max_bytes: u64, cancel: u64) -> HttpGetResult {
+        state.with_mutex { mut st =>
+            st.http_get_calls.push(HttpGetCall {
+                url: url.clone(),
+                max_bytes,
+                cancel,
+            })
+            st.http_get_replies.try_remove(0).unwrap_or(.Ok([]))
+        }
+    }
+
+    fn download(url: str, dest: str, sha256: str, max_bytes: u64, cancel: u64) -> DownloadResult {
+        state.with_mutex { mut st =>
+            st.download_calls.push(DownloadCall {
+                url: url.clone(),
+                dest: dest.clone(),
+                sha256: sha256.clone(),
+                max_bytes,
+                cancel,
+            })
+            st.download_replies.try_remove(0).unwrap_or(.Ok)
+        }
+    }
+
+    fn local_appdata() -> str {
+        state.with_mutex { mut st =>
+            st.local_appdata_calls += 1u64
+            st.local_appdata.clone()
+        }
+    }
+
+    fn exe_path() -> str {
+        state.with_mutex { mut st =>
+            st.exe_path_calls += 1u64
+            st.exe_path.clone()
+        }
+    }
+
+    fn full_path(path: str) -> str {
+        state.with_mutex { mut st =>
+            st.full_path_calls.push(path.clone())
+            st.full_path_replies.try_remove(0).unwrap_or(path.clone())
+        }
+    }
+
+    fn pid() -> u32 {
+        state.with_mutex { mut st =>
+            st.pid_calls += 1u64
+            st.pid
+        }
+    }
+
+    fn spawn(exe: str, args: [str], detach: bool) -> bool {
+        state.with_mutex { mut st =>
+            st.spawn_calls.push(SpawnCall {
+                exe: exe.clone(),
+                args: std.slice.to_vec(args),
+                detach,
+            })
+            st.spawn_replies.try_remove(0).unwrap_or(true)
+        }
+    }
+
+    fn wait_pid(pid: u32, timeout_ms: u64) -> WaitOutcome {
+        state.with_mutex { mut st =>
+            st.wait_pid_calls.push(WaitPidCall { pid, timeout_ms })
+            st.wait_pid_replies.try_remove(0).unwrap_or(.Exited)
+        }
+    }
+
+    fn stage_self(old_exe: str, timeout_ms: u64) -> bool {
+        state.with_mutex { mut st =>
+            st.stage_self_calls.push(PathTimeoutCall {
+                old_exe: old_exe.clone(),
+                timeout_ms,
+            })
+            st.stage_self_replies.try_remove(0).unwrap_or(true)
+        }
+    }
+
+    fn replace_exe(old_exe: str, timeout_ms: u64) -> bool {
+        state.with_mutex { mut st =>
+            st.replace_exe_calls.push(PathTimeoutCall {
+                old_exe: old_exe.clone(),
+                timeout_ms,
+            })
+            st.replace_exe_replies.try_remove(0).unwrap_or(true)
+        }
+    }
+
+    fn placement_get(hwnd: u64) -> Option<Placement> {
+        state.with_mutex { mut st =>
+            st.placement_get_calls.push(hwnd)
+            st.placement_get_replies.try_remove(0).unwrap_or(st.placement)
+        }
+    }
+
+    fn placement_apply(hwnd: u64, placement: Placement) -> bool {
+        state.with_mutex { mut st =>
+            st.placement_apply_calls.push(PlacementApplyCall { hwnd, placement })
+            let ok: bool = st.placement_apply_replies.try_remove(0).unwrap_or(true)
+            if ok {
+                st.placement = .Some(placement)
+            }
+            ok
+        }
+    }
+
+    fn error_box(text: str, page_url: str) {
+        state.with_mutex { mut st =>
+            st.error_box_calls.push(ErrorBoxCall {
+                text: text.clone(),
+                page_url: page_url.clone(),
+            })
+        }
+    }
+}

@@ -1,0 +1,235 @@
+/// Unit tests for `UpdateSys`: scriptable `UpdateSys.Memory` host recording/defaults/scripting
+/// and basic pure calls through `UpdateSys.Live` (no network or window required).
+namespace imgv_tests
+
+test "UpdateSys.Memory records cancel handles" {
+    provide { imgv.UpdateSys.Memory } {
+        assert imgv.MemoryUpdateCtrl.created_cancels().is_empty()
+        let h1 = imgv.UpdateSys.cancel_new()
+        let h2 = imgv.UpdateSys.cancel_new()
+        assert h1 == 1u64
+        assert h2 == 2u64
+        imgv.UpdateSys.cancel_signal(h1)
+        imgv.UpdateSys.cancel_signal(h2)
+        imgv.UpdateSys.cancel_free(h1)
+        imgv.UpdateSys.cancel_free(h2)
+        assert imgv.MemoryUpdateCtrl.created_cancels() == [1u64, 2u64]
+        assert imgv.MemoryUpdateCtrl.signaled_cancels() == [1u64, 2u64]
+        assert imgv.MemoryUpdateCtrl.freed_cancels() == [1u64, 2u64]
+        imgv.MemoryUpdateCtrl.reset()
+        assert imgv.MemoryUpdateCtrl.created_cancels().is_empty()
+        assert imgv.UpdateSys.cancel_new() == 1u64
+    }
+}
+
+test "UpdateSys.Memory scripts http_get and download and records calls" {
+    provide { imgv.UpdateSys.Memory } {
+        let hello: Vec<u8> = std.bytes.of_str("hello")
+        imgv.MemoryUpdateCtrl.push_http_get_reply(.Ok(hello))
+        imgv.MemoryUpdateCtrl.push_http_get_reply(.Network)
+        imgv.MemoryUpdateCtrl.push_http_get_reply(.Invalid)
+
+        match imgv.UpdateSys.http_get("https://example.test/a", 1024u64, 7u64) {
+            .Ok(body) => {
+                assert body.len() == 5u64
+                assert body == [104u8, 101u8, 108u8, 108u8, 111u8]
+            }
+            _ => assert false
+        }
+        assert imgv.UpdateSys.http_get("https://example.test/b", 10u64, 8u64) is .Network
+        assert imgv.UpdateSys.http_get("https://example.test/c", 10u64, 9u64) is .Invalid
+        // Unqueued reply default is .Ok with an empty body.
+        match imgv.UpdateSys.http_get("https://example.test/d", 0u64, 0u64) {
+            .Ok(body) => assert body.is_empty()
+            _ => assert false
+        }
+        let calls = imgv.MemoryUpdateCtrl.http_get_calls()
+        assert calls.len() == 4u64
+        assert calls[0].url == "https://example.test/a"
+        assert calls[0].max_bytes == 1024u64 && calls[0].cancel == 7u64
+        assert calls[3].url == "https://example.test/d"
+        assert calls[3].max_bytes == 0u64 && calls[3].cancel == 0u64
+
+        imgv.MemoryUpdateCtrl.push_download_reply(.ChecksumMismatch)
+        imgv.MemoryUpdateCtrl.push_download_reply(.Io)
+        imgv.MemoryUpdateCtrl.push_download_reply(.Cancelled)
+        assert imgv.UpdateSys.download("https://example.test/imgv.exe", "C:\\out.exe", "aa", 2048u64, 5u64) is .ChecksumMismatch
+        assert imgv.UpdateSys.download("https://example.test/imgv.exe", "C:\\out.exe", "bb", 2048u64, 5u64) is .Io
+        assert imgv.UpdateSys.download("https://example.test/imgv.exe", "C:\\out.exe", "cc", 2048u64, 5u64) is .Cancelled
+        // Unqueued reply default is .Ok.
+        assert imgv.UpdateSys.download("https://example.test/imgv.exe", "C:\\other.exe", "dd", 4096u64, 0u64) is .Ok
+        let dcalls = imgv.MemoryUpdateCtrl.download_calls()
+        assert dcalls.len() == 4u64
+        assert dcalls[0].url == "https://example.test/imgv.exe"
+        assert dcalls[0].dest == "C:\\out.exe"
+        assert dcalls[0].sha256 == "aa"
+        assert dcalls[0].max_bytes == 2048u64 && dcalls[0].cancel == 5u64
+        assert dcalls[3].dest == "C:\\other.exe"
+    }
+}
+
+test "UpdateSys.Memory scripts paths, pid, spawn, wait, stage, and replace" {
+    provide { imgv.UpdateSys.Memory } {
+        assert imgv.UpdateSys.local_appdata() == "C:\\MemLocalAppData"
+        assert imgv.UpdateSys.exe_path() == "C:\\MemPrograms\\imgv\\imgv.exe"
+        assert imgv.UpdateSys.pid() == 4242u32
+        assert imgv.MemoryUpdateCtrl.local_appdata_calls() == 1u64
+        assert imgv.MemoryUpdateCtrl.exe_path_calls() == 1u64
+        assert imgv.MemoryUpdateCtrl.pid_calls() == 1u64
+
+        imgv.MemoryUpdateCtrl.set_local_appdata("D:\\Local")
+        imgv.MemoryUpdateCtrl.set_exe_path("D:\\Apps\\imgv.exe")
+        imgv.MemoryUpdateCtrl.set_pid(99u32)
+        assert imgv.UpdateSys.local_appdata() == "D:\\Local"
+        assert imgv.UpdateSys.exe_path() == "D:\\Apps\\imgv.exe"
+        assert imgv.UpdateSys.pid() == 99u32
+
+        assert imgv.UpdateSys.full_path("rel\\path.png") == "rel\\path.png"
+        imgv.MemoryUpdateCtrl.push_full_path_reply("C:\\abs\\path.png")
+        assert imgv.UpdateSys.full_path("rel\\path.png") == "C:\\abs\\path.png"
+        let fcalls = imgv.MemoryUpdateCtrl.full_path_calls()
+        assert fcalls.len() == 2u64
+        assert fcalls[0] == "rel\\path.png"
+        assert fcalls[1] == "rel\\path.png"
+
+        imgv.MemoryUpdateCtrl.push_spawn_reply(false)
+        let helper_args: Vec<str> = ["--apply-update", "C:\\imgv.exe", "12"]
+        assert !imgv.UpdateSys.spawn("C:\\imgv.exe", helper_args, true)
+        assert imgv.UpdateSys.spawn("C:\\imgv.exe", ["--reopen"], false)
+        let scalls = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert scalls.len() == 2u64
+        assert scalls[0].exe == "C:\\imgv.exe"
+        assert scalls[0].args.len() == 3u64
+        assert scalls[0].args[0] == "--apply-update"
+        assert scalls[0].args[1] == "C:\\imgv.exe"
+        assert scalls[0].args[2] == "12"
+        assert scalls[0].detach
+        assert scalls[1].args.len() == 1u64
+        assert scalls[1].args[0] == "--reopen"
+        assert !scalls[1].detach
+
+        imgv.MemoryUpdateCtrl.push_wait_pid_reply(.Timeout)
+        imgv.MemoryUpdateCtrl.push_wait_pid_reply(.Error)
+        assert imgv.UpdateSys.wait_pid(55u32, 15000u64) is .Timeout
+        assert imgv.UpdateSys.wait_pid(56u32, 100u64) is .Error
+        assert imgv.UpdateSys.wait_pid(57u32, 0u64) is .Exited
+        let wcalls = imgv.MemoryUpdateCtrl.wait_pid_calls()
+        assert wcalls.len() == 3u64
+        assert wcalls[0].pid == 55u32 && wcalls[0].timeout_ms == 15000u64
+        assert wcalls[2].pid == 57u32 && wcalls[2].timeout_ms == 0u64
+
+        imgv.MemoryUpdateCtrl.push_stage_self_reply(false)
+        imgv.MemoryUpdateCtrl.push_replace_exe_reply(false)
+        assert !imgv.UpdateSys.stage_self("C:\\Apps\\imgv.exe", 10000u64)
+        assert imgv.UpdateSys.stage_self("C:\\Apps\\imgv.exe", 3000u64)
+        assert !imgv.UpdateSys.replace_exe("C:\\Apps\\imgv.exe", 10000u64)
+        assert imgv.UpdateSys.replace_exe("C:\\Apps\\imgv.exe", 3000u64)
+        let stcalls = imgv.MemoryUpdateCtrl.stage_self_calls()
+        assert stcalls.len() == 2u64
+        assert stcalls[0].old_exe == "C:\\Apps\\imgv.exe" && stcalls[0].timeout_ms == 10000u64
+        assert stcalls[1].timeout_ms == 3000u64
+        let rpcalls = imgv.MemoryUpdateCtrl.replace_exe_calls()
+        assert rpcalls.len() == 2u64
+        assert rpcalls[0].old_exe == "C:\\Apps\\imgv.exe" && rpcalls[0].timeout_ms == 10000u64
+        assert rpcalls[1].timeout_ms == 3000u64
+    }
+}
+
+test "UpdateSys.Memory placement round-trip, scripting, and error_box recording" {
+    provide { imgv.UpdateSys.Memory } {
+        let p1: imgv.Placement = imgv.Placement { x: -100i32, y: 40i32, w: 1080i32, h: 720i32, max: false }
+        let p2: imgv.Placement = imgv.Placement { x: 10i32, y: 20i32, w: 800i32, h: 600i32, max: true }
+        assert imgv.UpdateSys.placement_get(123u64) is .None
+        imgv.MemoryUpdateCtrl.set_placement(.Some(p1))
+        match imgv.UpdateSys.placement_get(123u64) {
+            .Some(p) => assert p == p1
+            .None => assert false
+        }
+        assert imgv.UpdateSys.placement_apply(456u64, p2)
+        match imgv.UpdateSys.placement_get(456u64) {
+            .Some(p) => assert p == p2
+            .None => assert false
+        }
+        let gcalls = imgv.MemoryUpdateCtrl.placement_get_calls()
+        assert gcalls.len() == 3u64
+        assert gcalls[0] == 123u64 && gcalls[1] == 123u64 && gcalls[2] == 456u64
+        let acalls = imgv.MemoryUpdateCtrl.placement_apply_calls()
+        assert acalls.len() == 1u64
+        assert acalls[0].hwnd == 456u64 && acalls[0].placement == p2
+
+        // Scripted get reply overrides the round-trip value once.
+        imgv.MemoryUpdateCtrl.push_placement_get_reply(.None)
+        assert imgv.UpdateSys.placement_get(456u64) is .None
+        match imgv.UpdateSys.placement_get(456u64) {
+            .Some(p) => assert p == p2
+            .None => assert false
+        }
+
+        // Failed apply is recorded but does not change the round-trip placement.
+        imgv.MemoryUpdateCtrl.push_placement_apply_reply(false)
+        assert !imgv.UpdateSys.placement_apply(456u64, p1)
+        match imgv.MemoryUpdateCtrl.current_placement() {
+            .Some(p) => assert p == p2
+            .None => assert false
+        }
+        assert imgv.UpdateSys.placement_apply(456u64, p1)
+
+        imgv.UpdateSys.error_box("Couldn't install", "https://github.com/w3barsi/imgv/releases/tag/v0.1.1")
+        imgv.UpdateSys.error_box("No page", "")
+        let ecalls = imgv.MemoryUpdateCtrl.error_box_calls()
+        assert ecalls.len() == 2u64
+        assert ecalls[0].text == "Couldn't install"
+        assert ecalls[0].page_url == "https://github.com/w3barsi/imgv/releases/tag/v0.1.1"
+        assert ecalls[1].text == "No page" && ecalls[1].page_url.is_empty()
+
+        imgv.MemoryUpdateCtrl.reset()
+        assert imgv.MemoryUpdateCtrl.http_get_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.download_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.spawn_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.error_box_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.current_placement() is .None
+        assert imgv.MemoryUpdateCtrl.local_appdata_calls() == 0u64
+        assert imgv.UpdateSys.pid() == 4242u32
+    }
+}
+
+@target(os = "windows")
+test "UpdateSys.Live path, cancel, invalid inputs, and spawn basics" {
+    provide { imgv.UpdRaw, imgv.UpdateSys.Live } {
+        assert imgv.UpdateSys.pid() > 0u32
+        let exe = imgv.UpdateSys.exe_path()
+        assert !exe.is_empty()
+        let local = imgv.UpdateSys.local_appdata()
+        assert !local.is_empty()
+        let abs = imgv.UpdateSys.full_path(".")
+        assert abs.len() >= 3u64
+        assert imgv.UpdateSys.full_path("").is_empty()
+
+        let c = imgv.UpdateSys.cancel_new()
+        assert c != 0u64
+        imgv.UpdateSys.cancel_signal(c)
+        // Pre-cancelled requests return immediately without touching the network.
+        assert imgv.UpdateSys.http_get("https://example.com/", 1024u64, c) is .Cancelled
+        imgv.UpdateSys.cancel_free(c)
+
+        assert imgv.UpdateSys.http_get("http://example.com/", 1024u64, 0u64) is .Invalid
+        assert imgv.UpdateSys.http_get("https://example.com/", 0u64, 0u64) is .Invalid
+        assert imgv.UpdateSys.download("https://example.com/", "C:\\mem-unused\\out.exe", "abc", 1024u64, 0u64) is .Invalid
+        assert imgv.UpdateSys.download("http://example.com/", "C:\\mem-unused\\out.exe", "0000000000000000000000000000000000000000000000000000000000000000", 1024u64, 0u64) is .Invalid
+
+        assert imgv.UpdateSys.placement_get(0u64) is .None
+        let p: imgv.Placement = imgv.Placement { x: 0i32, y: 0i32, w: 100i32, h: 100i32, max: false }
+        assert !imgv.UpdateSys.placement_apply(0u64, p)
+        assert imgv.UpdateSys.wait_pid(0u32, 10u64) is .Error
+        assert !imgv.UpdateSys.spawn("C:\\definitely\\missing\\imgv-test.exe", [], true)
+        // Real detached spawn with arguments (cmd.exe is present on every Windows install).
+        assert imgv.UpdateSys.spawn("C:\\Windows\\System32\\cmd.exe", ["/c", "exit", "0"], true)
+        // Embedded NUL bytes are rejected before reaching CreateProcessW.
+        let bad = std.bytes.Bytes.new()
+        bad.push_str("bad")
+        bad.push_byte(0u8)
+        bad.push_str("arg")
+        let bad_arg: str = bad.to_str() ?? ""
+        assert !imgv.UpdateSys.spawn("C:\\Windows\\System32\\cmd.exe", [bad_arg], false)
+    }
+}

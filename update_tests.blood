@@ -1,0 +1,1135 @@
+/// Orchestration tests for update.blood using `UpdateSys.Memory` (plus `MemFs` for directory and
+/// cleanup paths): worker protocol, state transitions, helper spawn/relaunch arguments, and
+/// helper-mode failure recovery.
+namespace imgv_tests
+
+// --- Fixtures and helpers --------------------------------------------------------------------
+
+priv fn ut_sha_a() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+priv fn ut_sha_a_upper() -> str {
+    "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+}
+
+priv fn ut_sha_b() -> str {
+    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+}
+
+priv fn ut_sha_b_upper() -> str {
+    "FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210"
+}
+
+priv fn ut_asset_url() -> str {
+    "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe"
+}
+
+priv fn ut_checksum_url() -> str {
+    "https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256"
+}
+
+priv fn ut_page_url() -> str {
+    "https://github.com/w3barsi/imgv/releases/tag/v0.2.0"
+}
+
+priv fn ut_digest_field(sha: str) -> str {
+    "\"sha256:${sha}\""
+}
+
+priv fn ut_release_digest(tag: str, digest_value: str) -> str {
+    let parts: Vec<str> = [
+        r#"{"tag_name":""#,
+        tag.clone(),
+        r#"","html_url":"https://github.com/w3barsi/imgv/releases/tag/v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","size":3700000"#,
+    ]
+    if !digest_value.is_empty() {
+        parts.push(r#","digest":"#)
+        parts.push(digest_value.clone())
+    }
+    parts.push("}]}")
+    std.text.join(parts, "")
+}
+
+priv fn ut_release_fallback() -> str {
+    r#"{"tag_name":"v0.2.0","html_url":"https://github.com/w3barsi/imgv/releases/tag/v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","size":3700000},{"name":"imgv.exe.sha256","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe.sha256"}]}"#
+}
+
+priv fn ut_release_no_checksum() -> str {
+    r#"{"tag_name":"v0.2.0","assets":[{"name":"imgv.exe","browser_download_url":"https://github.com/w3barsi/imgv/releases/download/v0.2.0/imgv.exe","size":3700000}]}"#
+}
+
+priv fn ut_checksum_body(sha: str) -> str {
+    "${sha}  imgv.exe\n"
+}
+
+priv fn ut_info() -> imgv.UpdateInfo {
+    imgv.UpdateInfo {
+        version: "0.2.0",
+        tag: "v0.2.0",
+        asset_url: ut_asset_url(),
+        sha256: ut_sha_a(),
+        checksum_url: "",
+        size: 3700000u64,
+        page_url: ut_page_url(),
+    }
+}
+
+priv fn ut_ok_body(text: str) -> imgv.HttpGetResult {
+    .Ok(std.bytes.of_str(text))
+}
+
+priv fn ut_tokens_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ut_available_state() -> imgv.UpdateState {
+    imgv.UpdateState {
+        phase: imgv.UpdatePhase.Available,
+        version: "0.2.0",
+        asset_url: ut_asset_url(),
+        sha256: ut_sha_a(),
+        size: 3700000u64,
+        page_url: ut_page_url(),
+        gen: 1u64,
+    }
+}
+
+priv fn ut_downloading_state(gen: u64) -> imgv.UpdateState {
+    imgv.UpdateState {
+        phase: imgv.UpdatePhase.Downloading,
+        version: "0.2.0",
+        asset_url: ut_asset_url(),
+        sha256: ut_sha_a(),
+        size: 3700000u64,
+        page_url: ut_page_url(),
+        gen,
+        busy: true,
+    }
+}
+
+priv fn ut_downloading_pending_state() -> imgv.UpdateState {
+    imgv.UpdateState {
+        phase: imgv.UpdatePhase.Downloading,
+        version: "0.2.0",
+        asset_url: ut_asset_url(),
+        sha256: ut_sha_a(),
+        size: 3700000u64,
+        page_url: ut_page_url(),
+        gen: 1u64,
+        pending: true,
+    }
+}
+
+priv fn ut_write_at(path: str, ns: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str("x"))?
+    std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns } })?
+}
+
+priv fn ut_helper_tokens_window() -> Vec<str> {
+    let v: Vec<str> = [
+        "--apply-update",
+        "C:\\Program Files\\imgv\\imgv.exe",
+        "4321",
+        "--reopen",
+        "D:\\Pics\\Café \"x\" 2.png",
+        "--window",
+        "-100,40,1080,720,1",
+        "--page",
+        ut_page_url(),
+    ]
+    v
+}
+
+priv fn ut_helper_tokens_fullscreen() -> Vec<str> {
+    let v: Vec<str> = [
+        "--apply-update",
+        "C:/Program Files/imgv/imgv.exe",
+        "7",
+        "--reopen",
+        "C:\\a b.png",
+        "--fullscreen",
+        "--page",
+        ut_page_url(),
+    ]
+    v
+}
+
+priv fn ut_expected_relaunch_window() -> Vec<str> {
+    let v: Vec<str> = [
+        "--reopen",
+        "D:\\Pics\\Café \"x\" 2.png",
+        "--window",
+        "-100,40,1080,720,1",
+    ]
+    v
+}
+
+priv fn ut_expected_relaunch_fullscreen() -> Vec<str> {
+    let v: Vec<str> = ["--reopen", "C:\\a b.png", "--fullscreen"]
+    v
+}
+
+// Wrapper used to verify callers can pass an embedded `update: UpdateState` field as `mut`.
+priv struct UtHost {
+    st: imgv.UpdateState,
+}
+
+// --- Path helpers and stale cleanup ----------------------------------------------------------
+
+test "update path helpers and release URL" {
+    assert imgv.release_latest_url() == "https://api.github.com/repos/w3barsi/imgv/releases/latest"
+    assert imgv.updates_dir("C:\\Users\\u\\AppData\\Local") == "C:\\Users\\u\\AppData\\Local\\imgv\\updates"
+    assert imgv.updates_dir("C:\\Local\\") == "C:\\Local\\imgv\\updates"
+    assert imgv.updates_dir("/mem") == "/mem/imgv/updates"
+    assert imgv.updates_dir("") == ""
+    assert imgv.update_file_name("0.2.0") == "imgv-0.2.0.exe"
+    assert imgv.update_file_name("0.2") == ""
+    assert imgv.update_file_name("../x") == ""
+    assert imgv.update_file_name("") == ""
+    assert imgv.update_dest_path("C:\\Local\\imgv\\updates", "0.2.0") == "C:\\Local\\imgv\\updates\\imgv-0.2.0.exe"
+    assert imgv.update_dest_path("/mem/imgv/updates", "0.2.0") == "/mem/imgv/updates/imgv-0.2.0.exe"
+    assert imgv.update_dest_path("", "0.2.0") == ""
+    assert imgv.update_dest_path("/mem/imgv/updates", "bad") == ""
+}
+
+test "cleanup_stale removes only old matching files and ignores missing dirs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/upd")?
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.Fs.make_dir_all("/upd/imgv-0.0.1.exe")?
+        let now: i64 = 1_000_000_000_000_000_000i64
+        let hour: i64 = imgv.UPDATE_STALE_PART_AGE_NS.to_i64()
+        let day: i64 = imgv.UPDATE_STALE_EXE_AGE_NS.to_i64()
+        // .part: older than 1h is removed (any *.part), fresh is kept.
+        ut_write_at("/upd/imgv-0.2.0.exe.part", now - hour - 1i64)?
+        ut_write_at("/upd/other.part", now - hour - 1i64)?
+        ut_write_at("/upd/imgv-0.2.1.exe.part", now - hour + 1i64)?
+        // imgv-*.exe: older than 1 day is removed (boundary included), fresh/future kept.
+        ut_write_at("/upd/imgv-0.2.0.exe", now - day - 1i64)?
+        ut_write_at("/upd/imgv-0.1.9.exe", now - day)?
+        ut_write_at("/upd/imgv-0.2.1.exe", now - day + 1i64)?
+        ut_write_at("/upd/imgv-0.2.2.exe", now + 1000i64)?
+        ut_write_at("/upd/notes.exe", now - day - 1i64)?
+        // <exe>.new older than 1 day.
+        ut_write_at("/app/imgv.exe.new", now - day - 1i64)?
+        ut_write_at("/app/imgv.exe.new2", now - day - 1i64)?
+
+        let r = imgv.cleanup_stale("/upd", "/app/imgv.exe", now)
+        assert r.removed_parts == 2u64
+        assert r.removed_exes == 2u64
+        assert r.removed_new
+        assert !std.sys.Fs.exists("/upd/imgv-0.2.0.exe.part")?
+        assert !std.sys.Fs.exists("/upd/other.part")?
+        assert std.sys.Fs.exists("/upd/imgv-0.2.1.exe.part")?
+        assert !std.sys.Fs.exists("/upd/imgv-0.2.0.exe")?
+        assert !std.sys.Fs.exists("/upd/imgv-0.1.9.exe")?
+        assert std.sys.Fs.exists("/upd/imgv-0.2.1.exe")?
+        assert std.sys.Fs.exists("/upd/imgv-0.2.2.exe")?
+        assert std.sys.Fs.exists("/upd/notes.exe")?
+        assert std.sys.Fs.exists("/upd/imgv-0.0.1.exe")?
+        assert !std.sys.Fs.exists("/app/imgv.exe.new")?
+        assert std.sys.Fs.exists("/app/imgv.exe.new2")?
+
+        // A fresh <exe>.new is kept.
+        ut_write_at("/app/imgv.exe.new", now - 10i64)?
+        let r2 = imgv.cleanup_stale("/upd", "/app/imgv.exe", now)
+        assert r2.removed_parts == 0u64 && r2.removed_exes == 0u64 && !r2.removed_new
+        assert std.sys.Fs.exists("/app/imgv.exe.new")?
+
+        // Missing directories are best-effort no-ops.
+        let r3 = imgv.cleanup_stale("/missing", "/missing2/imgv.exe", now)
+        assert r3.removed_parts == 0u64 && r3.removed_exes == 0u64 && !r3.removed_new
+        let r4 = imgv.cleanup_stale("", "", now)
+        assert r4.removed_parts == 0u64 && r4.removed_exes == 0u64 && !r4.removed_new
+    }
+}
+
+// --- Check and download through the worker functions -----------------------------------------
+
+test "check_update treats HTTP, network, malformed, older/equal and bad digest as no update" {
+    provide { imgv.UpdateSys.Memory } {
+        let digest = ut_digest_field(ut_sha_a())
+        let replies: Vec<imgv.HttpGetResult> = [
+            .HttpStatus,
+            .Network,
+            .Cancelled,
+            .TooLarge,
+            .Invalid,
+            ut_ok_body("not json"),
+            ut_ok_body(ut_release_digest("v0.0.9", digest)),
+            ut_ok_body(ut_release_digest("v0.1.0", digest)),
+            ut_ok_body(ut_release_digest("v0.2.0", "\"sha256:nothex\"")),
+            ut_ok_body(ut_release_no_checksum()),
+        ];
+        assert replies.len() == 10u64
+        while !replies.is_empty() {
+            let reply = replies.pop()?
+            let before = imgv.MemoryUpdateCtrl.http_get_calls().len()
+            imgv.MemoryUpdateCtrl.push_http_get_reply(reply)
+            assert imgv.check_update(9u64) is .None
+            let calls = imgv.MemoryUpdateCtrl.http_get_calls()
+            assert calls.len() == before + 1u64
+            let last = calls[before]
+            assert last.url == imgv.release_latest_url()
+            assert last.max_bytes == imgv.MAX_RELEASE_RESPONSE_BYTES
+            assert last.cancel == 9u64
+        }
+    }
+}
+
+test "check_update offers release with API digest and normalizes it" {
+    provide { imgv.UpdateSys.Memory } {
+        let json = ut_release_digest("v0.2.0", ut_digest_field(ut_sha_a_upper()))
+        imgv.MemoryUpdateCtrl.push_http_get_reply(ut_ok_body(json))
+        let got = imgv.check_update(77u64)
+        assert got is .Some(_)
+        let info = match got {
+            .Some(v) => v,
+            .None => return,
+        }
+        assert info.version == "0.2.0"
+        assert info.tag == "v0.2.0"
+        assert info.asset_url == ut_asset_url()
+        assert info.sha256 == ut_sha_a()
+        assert info.checksum_url == ""
+        assert info.size == 3700000u64
+        assert info.page_url == ut_page_url()
+        let calls = imgv.MemoryUpdateCtrl.http_get_calls()
+        assert calls.len() == 1u64
+        assert calls[0].url == "https://api.github.com/repos/w3barsi/imgv/releases/latest"
+        assert calls[0].max_bytes == imgv.MAX_RELEASE_RESPONSE_BYTES
+        assert calls[0].cancel == 77u64
+    }
+}
+
+test "check_update fetches checksum fallback with capped second GET" {
+    provide { imgv.UpdateSys.Memory } {
+        imgv.MemoryUpdateCtrl.push_http_get_reply(ut_ok_body(ut_release_fallback()))
+        imgv.MemoryUpdateCtrl.push_http_get_reply(ut_ok_body(ut_checksum_body(ut_sha_b_upper())))
+        let got = imgv.check_update(42u64)
+        assert got is .Some(_)
+        let info = match got {
+            .Some(v) => v,
+            .None => return,
+        }
+        assert info.version == "0.2.0"
+        assert info.asset_url == ut_asset_url()
+        assert info.sha256 == ut_sha_b()
+        assert info.checksum_url == ut_checksum_url()
+        assert info.page_url == ut_page_url()
+        let calls = imgv.MemoryUpdateCtrl.http_get_calls()
+        assert calls.len() == 2u64
+        assert calls[0].url == "https://api.github.com/repos/w3barsi/imgv/releases/latest"
+        assert calls[0].max_bytes == imgv.MAX_RELEASE_RESPONSE_BYTES
+        assert calls[0].cancel == 42u64
+        assert calls[1].url == ut_checksum_url()
+        assert calls[1].max_bytes == imgv.MAX_CHECKSUM_RESPONSE_BYTES
+        assert calls[1].cancel == 42u64
+    }
+}
+
+test "check_update checksum fetch failure or invalid body is silent no-update" {
+    provide { imgv.UpdateSys.Memory } {
+        let failures: Vec<imgv.HttpGetResult> = [
+            .Network,
+            .HttpStatus,
+            .Cancelled,
+            .TooLarge,
+            .Invalid,
+            ut_ok_body(""),
+            ut_ok_body("deadbeef  imgv.exe\n"),
+            ut_ok_body("${ut_sha_a()}  other.exe\n"),
+            ut_ok_body("not a checksum"),
+            .Ok([0xFFu8, 0xFEu8]),
+        ];
+        while !failures.is_empty() {
+            let second = failures.pop()?
+            imgv.MemoryUpdateCtrl.reset()
+            imgv.MemoryUpdateCtrl.push_http_get_reply(ut_ok_body(ut_release_fallback()))
+            imgv.MemoryUpdateCtrl.push_http_get_reply(second)
+            assert imgv.check_update(55u64) is .None
+            let calls = imgv.MemoryUpdateCtrl.http_get_calls()
+            assert calls.len() == 2u64
+            assert calls[0].url == imgv.release_latest_url()
+            assert calls[1].url == ut_checksum_url()
+            assert calls[1].max_bytes == imgv.MAX_CHECKSUM_RESPONSE_BYTES
+            assert calls[1].cancel == 55u64
+        }
+        // Unqueued default reply is .Ok([]) -> empty checksum file -> no update.
+        imgv.MemoryUpdateCtrl.reset()
+        imgv.MemoryUpdateCtrl.push_http_get_reply(ut_ok_body(ut_release_fallback()))
+        assert imgv.check_update(56u64) is .None
+        assert imgv.MemoryUpdateCtrl.http_get_calls().len() == 2u64
+    }
+}
+
+test "download_update creates updates dir and maps DownloadResult outcomes" {
+    provide { imgv.UpdateSys.Memory, std.sys.MemFs } {
+        imgv.MemoryUpdateCtrl.set_local_appdata("/mem")
+        let cases: Vec<(imgv.DownloadResult, imgv.UpdateDownloadStatus)> = [
+            (imgv.DownloadResult.Ok, imgv.UpdateDownloadStatus.Ok),
+            (imgv.DownloadResult.ChecksumMismatch, imgv.UpdateDownloadStatus.VerifyFailed),
+            (imgv.DownloadResult.Network, imgv.UpdateDownloadStatus.Failed),
+            (imgv.DownloadResult.HttpStatus, imgv.UpdateDownloadStatus.Failed),
+            (imgv.DownloadResult.TooLarge, imgv.UpdateDownloadStatus.Failed),
+            (imgv.DownloadResult.Io, imgv.UpdateDownloadStatus.Failed),
+            (imgv.DownloadResult.Invalid, imgv.UpdateDownloadStatus.Failed),
+            (imgv.DownloadResult.Cancelled, imgv.UpdateDownloadStatus.Cancelled),
+        ];
+        let i = 0u64
+        while !cases.is_empty() {
+            let (reply, expected) = cases.pop()?
+            imgv.MemoryUpdateCtrl.push_download_reply(reply)
+            let status = imgv.download_update(ut_asset_url(), "0.2.0", ut_sha_a_upper(), 33u64)
+            assert status == expected
+            let calls = imgv.MemoryUpdateCtrl.download_calls()
+            assert calls.len() == i + 1u64
+            let last = calls[i]
+            assert last.url == ut_asset_url()
+            assert last.dest == "/mem/imgv/updates/imgv-0.2.0.exe"
+            assert last.sha256 == ut_sha_a()
+            assert last.max_bytes == imgv.MAX_UPDATE_BYTES
+            assert last.cancel == 33u64
+            assert std.sys.Fs.exists("/mem/imgv/updates")?
+            i += 1u64
+        }
+        // Invalid digest/version and empty local appdata fail without calling download.
+        let before = imgv.MemoryUpdateCtrl.download_calls().len()
+        assert imgv.download_update(ut_asset_url(), "0.2.0", "zzz", 1u64) == imgv.UpdateDownloadStatus.Failed
+        assert imgv.download_update(ut_asset_url(), "0.2", ut_sha_a(), 1u64) == imgv.UpdateDownloadStatus.Failed
+        assert imgv.download_update("https://evil.example/imgv.exe", "0.2.0", ut_sha_a(), 1u64) == imgv.UpdateDownloadStatus.Failed
+        imgv.MemoryUpdateCtrl.set_local_appdata("")
+        assert imgv.download_update(ut_asset_url(), "0.2.0", ut_sha_a(), 1u64) == imgv.UpdateDownloadStatus.Failed
+        assert imgv.MemoryUpdateCtrl.download_calls().len() == before
+    }
+}
+
+test "download_update directory creation failure is a download failure" {
+    provide { imgv.UpdateSys.Memory, std.sys.MemFs } {
+        std.sys.Fs.write("/blocked", std.bytes.of_str("x"))?
+        imgv.MemoryUpdateCtrl.set_local_appdata("/blocked")
+        assert imgv.download_update(ut_asset_url(), "0.2.0", ut_sha_a(), 5u64) == imgv.UpdateDownloadStatus.Failed
+        assert imgv.MemoryUpdateCtrl.download_calls().is_empty()
+    }
+}
+
+// --- Worker loop through channels ------------------------------------------------------------
+
+test "update_worker round-trips requests, forwards cancel, and joins on close" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, imgv.UpdateSys.Memory, std.sys.MemFs } {
+        imgv.MemoryUpdateCtrl.set_local_appdata("/mem")
+        let cancel = imgv.UpdateSys.cancel_new()
+        assert cancel != 0u64
+        let req_ch = std.sync.Channel.new<imgv.UpdateReq>(1u64)
+        let res_ch = std.sync.Channel.new<imgv.UpdateRes>(2u64)
+        imgv.MemoryUpdateCtrl.push_http_get_reply(ut_ok_body(
+            ut_release_digest("v0.2.0", ut_digest_field(ut_sha_a())),
+        ))
+        imgv.MemoryUpdateCtrl.push_download_reply(.Ok)
+        imgv.MemoryUpdateCtrl.push_http_get_reply(.Cancelled)
+        imgv.MemoryUpdateCtrl.push_download_reply(.Cancelled)
+        let ok = scope {
+            let worker: std.tasks.Task<u32, std.tasks.NoError> = fork {
+                imgv.update_worker(req_ch, res_ch, cancel)
+            }
+            let s1 = req_ch.send(imgv.UpdateReq.Check { gen: 7u64 })
+            let r1 = res_ch.recv_timeout(5_000_000_000u64)
+            let check_ok = match r1 {
+                .Ok(res) => match res {
+                    .Checked { gen, info } => {
+                        match info {
+                            .Some(inf) => gen == 7u64 && inf.version == "0.2.0" && inf.sha256 == ut_sha_a(),
+                            .None => false,
+                        }
+                    }
+                    _ => false,
+                },
+                .Err(_) => false,
+            }
+            let s2 = req_ch.send(imgv.UpdateReq.Download {
+                url: ut_asset_url(),
+                sha256: ut_sha_a(),
+                version: "0.2.0",
+                gen: 9u64,
+            })
+            let r2 = res_ch.recv_timeout(5_000_000_000u64)
+            let download_ok = match r2 {
+                .Ok(res) => match res {
+                    .Downloaded { gen, status } => gen == 9u64 && status == imgv.UpdateDownloadStatus.Ok,
+                    _ => false,
+                },
+                .Err(_) => false,
+            }
+            let s3 = req_ch.send(imgv.UpdateReq.Check { gen: 10u64 })
+            let r3 = res_ch.recv_timeout(5_000_000_000u64)
+            let cancel_check_ok = match r3 {
+                .Ok(res) => match res {
+                    .Checked { gen, info } => gen == 10u64 && info is .None,
+                    _ => false,
+                },
+                .Err(_) => false,
+            }
+            let s4 = req_ch.send(imgv.UpdateReq.Download {
+                url: ut_asset_url(),
+                sha256: ut_sha_a(),
+                version: "0.2.0",
+                gen: 11u64,
+            })
+            let r4 = res_ch.recv_timeout(5_000_000_000u64)
+            let cancel_download_ok = match r4 {
+                .Ok(res) => match res {
+                    .Downloaded { gen, status } => gen == 11u64 && status == imgv.UpdateDownloadStatus.Cancelled,
+                    _ => false,
+                },
+                .Err(_) => false,
+            }
+            // Shutdown order: signal cancel, close the request channel, join the worker.
+            imgv.UpdateSys.cancel_signal(cancel)
+            std.sync.Channel.close(req_ch)
+            let joined = std.tasks.Task.join<u32, std.tasks.NoError>(move worker)
+            std.sync.Channel.release<imgv.UpdateReq>(move req_ch)
+            let worker_ok = match joined {
+                .Ok(code) => code == 0u32,
+                .Err(_) => false,
+            }
+            s1 is .Ok(_) && s2 is .Ok(_) && s3 is .Ok(_) && s4 is .Ok(_)
+                && check_ok && download_ok && cancel_check_ok && cancel_download_ok && worker_ok
+        };
+        std.sync.Channel.release<imgv.UpdateRes>(move res_ch);
+        imgv.UpdateSys.cancel_free(cancel)
+        assert ok
+        assert std.sys.Fs.exists("/mem/imgv/updates")?
+        assert imgv.MemoryUpdateCtrl.signaled_cancels() == [cancel]
+        assert imgv.MemoryUpdateCtrl.freed_cancels() == [cancel]
+        let gets = imgv.MemoryUpdateCtrl.http_get_calls()
+        assert gets.len() == 2u64
+        assert gets[0].url == imgv.release_latest_url() && gets[0].cancel == cancel
+        assert gets[1].url == imgv.release_latest_url() && gets[1].cancel == cancel
+        let downloads = imgv.MemoryUpdateCtrl.download_calls()
+        assert downloads.len() == 2u64
+        assert downloads[0].dest == "/mem/imgv/updates/imgv-0.2.0.exe"
+        assert downloads[0].sha256 == ut_sha_a()
+        assert downloads[0].max_bytes == imgv.MAX_UPDATE_BYTES
+        assert downloads[0].cancel == cancel
+        assert downloads[1].cancel == cancel
+    }
+}
+
+test "update_worker idle close joins without hanging" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, imgv.UpdateSys.Memory, std.sys.MemFs } {
+        let req_ch = std.sync.Channel.new<imgv.UpdateReq>(1u64)
+        let res_ch = std.sync.Channel.new<imgv.UpdateRes>(2u64)
+        let ok = scope {
+            let worker: std.tasks.Task<u32, std.tasks.NoError> = fork {
+                imgv.update_worker(req_ch, res_ch, 0u64)
+            }
+            std.sync.Channel.close(req_ch)
+            let joined = std.tasks.Task.join<u32, std.tasks.NoError>(move worker)
+            std.sync.Channel.release<imgv.UpdateReq>(move req_ch)
+            match joined {
+                .Ok(code) => code == 0u32,
+                .Err(_) => false,
+            }
+        };
+        std.sync.Channel.release<imgv.UpdateRes>(move res_ch);
+        assert ok
+    }
+}
+
+// --- State transitions and pump ---------------------------------------------------------------
+
+test "update start state, click guard, and poll predicate" {
+    let off = imgv.update_start_state(false)
+    assert off.phase == imgv.UpdatePhase.Idle
+    assert off.gen == 0u64 && !off.busy && !off.pending
+    assert off.version == "" && off.asset_url == "" && off.sha256 == "" && off.size == 0u64 && off.page_url == ""
+    assert imgv.update_start_request(off) is .None
+    assert !imgv.update_needs_poll(off)
+
+    let on = imgv.update_start_state(true)
+    assert on.phase == imgv.UpdatePhase.Checking
+    assert on.gen == 1u64 && on.busy && !on.pending
+    assert imgv.update_needs_poll(on)
+    let req = imgv.update_start_request(on)
+    assert req is .Some(_)
+    match req {
+        .Some(r) => match r {
+            .Check { gen } => assert gen == 1u64,
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+
+    let aborted = imgv.update_start_state(true)
+    imgv.update_start_send_failed(mut aborted)
+    assert aborted.phase == imgv.UpdatePhase.Idle
+    assert !aborted.busy && aborted.gen == 1u64
+    assert imgv.update_start_request(aborted) is .None
+    assert !imgv.update_needs_poll(aborted)
+
+    // Modified guard blocks an available update with the save-first status.
+    let st = ut_available_state()
+    let save = imgv.update_handle_click(mut st, true)
+    assert save.decision == imgv.UpdateClick.SaveFirst
+    assert save.status == imgv.STATUS_SAVE_FIRST
+    assert st.phase == imgv.UpdatePhase.Available
+    assert !st.pending && !st.busy && st.gen == 1u64
+
+    // Unmodified click on Available starts the download and sets pending + status.
+    let start = imgv.update_handle_click(mut st, false)
+    assert start.decision == imgv.UpdateClick.Start
+    assert start.status == imgv.STATUS_DOWNLOADING
+    assert st.phase == imgv.UpdatePhase.Downloading
+    assert st.pending && !st.busy && st.gen == 1u64
+
+    // Clicking while Downloading (or Idle/Checking) is ignored and leaves the status alone.
+    let ignore = imgv.update_handle_click(mut st, false)
+    assert ignore.decision == imgv.UpdateClick.Ignore
+    assert ignore.status == ""
+    assert st.phase == imgv.UpdatePhase.Downloading && st.pending
+
+    // The embedded-field call shape app State uses compiles and mutates in place.
+    let host = UtHost { st: ut_available_state() }
+    let hsave = imgv.update_handle_click(mut host.st, true)
+    assert hsave.decision == imgv.UpdateClick.SaveFirst
+    assert host.st.phase == imgv.UpdatePhase.Available
+    let hstart = imgv.update_handle_click(mut host.st, false)
+    assert hstart.decision == imgv.UpdateClick.Start
+    assert host.st.phase == imgv.UpdatePhase.Downloading && host.st.pending
+}
+
+test "update_pump adopts check results and silently drops failures and stale generations" {
+    provide { imgv.UpdateSys.Memory } {
+        let req_ch = std.sync.Channel.new<imgv.UpdateReq>(1u64)
+        let res_ch = std.sync.Channel.new<imgv.UpdateRes>(2u64)
+        let ctx = imgv.UpdateApplyContext {}
+        let st = imgv.update_start_state(true)
+        let pushed = res_ch.try_send(imgv.UpdateRes.Checked { gen: 1u64, info: .Some(ut_info()) })
+        assert pushed is .Ok(_)
+        let tick = imgv.update_pump(mut st, req_ch, res_ch, ctx)
+        assert tick.changed && !tick.quit && tick.status == ""
+        assert st.phase == imgv.UpdatePhase.Available
+        assert st.version == "0.2.0" && st.asset_url == ut_asset_url() && st.sha256 == ut_sha_a()
+        assert st.size == 3700000u64 && st.page_url == ut_page_url()
+        assert st.gen == 1u64 && !st.busy && !st.pending
+        assert !imgv.update_needs_poll(st)
+
+        // Check failure (None) returns silently to Idle and clears the info fields.
+        let failed = imgv.update_start_state(true)
+        let pushed2 = res_ch.try_send(imgv.UpdateRes.Checked { gen: 1u64, info: .None })
+        assert pushed2 is .Ok(_)
+        let tick2 = imgv.update_pump(mut failed, req_ch, res_ch, ctx)
+        assert tick2.changed && !tick2.quit && tick2.status == ""
+        assert failed.phase == imgv.UpdatePhase.Idle
+        assert !failed.busy && failed.version == "" && failed.asset_url == "" && failed.sha256 == ""
+        assert failed.size == 0u64 && failed.page_url == ""
+        assert !imgv.update_needs_poll(failed)
+
+        // A Checked result with an invalid digest is defensively treated as no update.
+        let invalid = imgv.update_start_state(true)
+        let bad_info = imgv.UpdateInfo {
+            version: "0.2.0",
+            tag: "v0.2.0",
+            asset_url: ut_asset_url(),
+            sha256: "bad",
+            checksum_url: "",
+            size: 1u64,
+            page_url: ut_page_url(),
+        }
+        let pushed3 = res_ch.try_send(imgv.UpdateRes.Checked { gen: 1u64, info: .Some(bad_info) })
+        assert pushed3 is .Ok(_)
+        let tick3 = imgv.update_pump(mut invalid, req_ch, res_ch, ctx)
+        assert tick3.changed && tick3.status == ""
+        assert invalid.phase == imgv.UpdatePhase.Idle && !invalid.busy && invalid.version == ""
+
+        // Stale generation: results with gen != st.gen are dropped and do not clear busy.
+        let stale = ut_downloading_state(2u64)
+        let s1 = res_ch.try_send(imgv.UpdateRes.Checked { gen: 1u64, info: .Some(ut_info()) })
+        assert s1 is .Ok(_)
+        let stale_tick = imgv.update_pump(mut stale, req_ch, res_ch, ctx)
+        assert !stale_tick.changed && !stale_tick.quit && stale_tick.status == ""
+        assert stale.phase == imgv.UpdatePhase.Downloading && stale.busy && stale.gen == 2u64
+        let s2 = res_ch.try_send(imgv.UpdateRes.Downloaded {
+            gen: 1u64,
+            status: imgv.UpdateDownloadStatus.Failed,
+        })
+        assert s2 is .Ok(_)
+        let stale_tick2 = imgv.update_pump(mut stale, req_ch, res_ch, ctx)
+        assert !stale_tick2.changed && stale_tick2.status == ""
+        assert stale.phase == imgv.UpdatePhase.Downloading && stale.busy
+        // The matching generation is processed: Failed -> Available + download-failed status.
+        let s3 = res_ch.try_send(imgv.UpdateRes.Downloaded {
+            gen: 2u64,
+            status: imgv.UpdateDownloadStatus.Failed,
+        })
+        assert s3 is .Ok(_)
+        let tick4 = imgv.update_pump(mut stale, req_ch, res_ch, ctx)
+        assert tick4.changed && !tick4.quit && tick4.status == imgv.STATUS_DOWNLOAD_FAILED
+        assert stale.phase == imgv.UpdatePhase.Available && !stale.busy && !stale.pending
+        assert stale.version == "0.2.0" && stale.asset_url == ut_asset_url() && stale.sha256 == ut_sha_a()
+
+        std.sync.Channel.release<imgv.UpdateReq>(move req_ch)
+        std.sync.Channel.release<imgv.UpdateRes>(move res_ch)
+    }
+}
+
+test "update_pump sends pending download, succeeds with helper spawn args, and requests quit" {
+    provide { imgv.UpdateSys.Memory } {
+        imgv.MemoryUpdateCtrl.set_local_appdata("/mem")
+        imgv.MemoryUpdateCtrl.set_exe_path("C:\\Apps\\imgv\\imgv.exe")
+        imgv.MemoryUpdateCtrl.set_pid(321u32)
+        let placement = imgv.Placement { x: -100i32, y: 40i32, w: 1080i32, h: 720i32, max: true }
+        imgv.MemoryUpdateCtrl.set_placement(.Some(placement))
+        let req_ch = std.sync.Channel.new<imgv.UpdateReq>(1u64)
+        let res_ch = std.sync.Channel.new<imgv.UpdateRes>(2u64)
+        let st = ut_available_state()
+        let click = imgv.update_handle_click(mut st, false)
+        assert click.decision == imgv.UpdateClick.Start
+        assert st.phase == imgv.UpdatePhase.Downloading && st.pending && !st.busy && st.gen == 1u64
+
+        // Nothing in flight: pump clears pending, bumps gen, and sends Download.
+        let ctx = imgv.UpdateApplyContext {
+            file_path: "C:\\Pics\\a b.png",
+            fullscreen: false,
+            hwnd: 777u64,
+        }
+        let tick = imgv.update_pump(mut st, req_ch, res_ch, ctx)
+        assert !tick.changed && !tick.quit && tick.status == ""
+        assert st.busy && !st.pending && st.gen == 2u64
+        let sent = req_ch.try_recv()
+        assert sent is .Ok(_)
+        match sent {
+            .Ok(req) => match req {
+                .Download { url, sha256, version, gen } => {
+                    assert url == ut_asset_url()
+                    assert sha256 == ut_sha_a()
+                    assert version == "0.2.0"
+                    assert gen == 2u64
+                }
+                _ => assert false,
+            },
+            .Err(_) => assert false,
+        }
+
+        // Download result Ok: spawn helper detached with relaunch args, return quit = true.
+        let pushed = res_ch.try_send(imgv.UpdateRes.Downloaded {
+            gen: 2u64,
+            status: imgv.UpdateDownloadStatus.Ok,
+        })
+        assert pushed is .Ok(_)
+        let tick2 = imgv.update_pump(mut st, req_ch, res_ch, ctx)
+        assert !tick2.changed && tick2.quit && tick2.status == ""
+        assert st.phase == imgv.UpdatePhase.Downloading && !st.busy && !st.pending
+        assert imgv.MemoryUpdateCtrl.full_path_calls() == ["C:\\Pics\\a b.png"]
+        assert imgv.MemoryUpdateCtrl.placement_get_calls() == [777u64]
+        assert imgv.MemoryUpdateCtrl.pid_calls() == 1u64
+        assert imgv.MemoryUpdateCtrl.exe_path_calls() == 1u64
+        assert imgv.MemoryUpdateCtrl.local_appdata_calls() == 1u64
+        let spawns = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns.len() == 1u64
+        assert spawns[0].exe == "/mem/imgv/updates/imgv-0.2.0.exe"
+        assert spawns[0].detach
+        let expected: Vec<str> = [
+            "--apply-update",
+            "C:\\Apps\\imgv\\imgv.exe",
+            "321",
+            "--reopen",
+            "C:\\Pics\\a b.png",
+            "--window",
+            "-100,40,1080,720,1",
+            "--page",
+            ut_page_url(),
+        ]
+        assert ut_tokens_eq(spawns[0].args, expected)
+
+        std.sync.Channel.release<imgv.UpdateReq>(move req_ch)
+        std.sync.Channel.release<imgv.UpdateRes>(move res_ch)
+    }
+}
+
+test "update_pump pending send failure reverts to Available with download-failed status" {
+    provide { imgv.UpdateSys.Memory } {
+        let req_ch = std.sync.Channel.new<imgv.UpdateReq>(1u64)
+        let res_ch = std.sync.Channel.new<imgv.UpdateRes>(2u64)
+        std.sync.Channel.close(req_ch)
+        let st = ut_downloading_pending_state()
+        let tick = imgv.update_pump(mut st, req_ch, res_ch, imgv.UpdateApplyContext {})
+        assert tick.changed && !tick.quit && tick.status == imgv.STATUS_DOWNLOAD_FAILED
+        assert st.phase == imgv.UpdatePhase.Available
+        assert !st.busy && !st.pending && st.gen == 2u64
+        assert st.version == "0.2.0" && st.sha256 == ut_sha_a()
+        std.sync.Channel.release<imgv.UpdateReq>(move req_ch)
+        std.sync.Channel.release<imgv.UpdateRes>(move res_ch)
+    }
+}
+
+test "update_pump maps verify/download failures and spawn failure to Available statuses" {
+    provide { imgv.UpdateSys.Memory } {
+        imgv.MemoryUpdateCtrl.set_local_appdata("/mem")
+        imgv.MemoryUpdateCtrl.set_exe_path("C:\\Apps\\imgv.exe")
+        imgv.MemoryUpdateCtrl.set_pid(9u32)
+        let req_ch = std.sync.Channel.new<imgv.UpdateReq>(1u64)
+        let res_ch = std.sync.Channel.new<imgv.UpdateRes>(2u64)
+        let ctx = imgv.UpdateApplyContext {}
+
+        let st = ut_downloading_state(2u64)
+        let p1 = res_ch.try_send(imgv.UpdateRes.Downloaded {
+            gen: 2u64,
+            status: imgv.UpdateDownloadStatus.VerifyFailed,
+        })
+        assert p1 is .Ok(_)
+        let t1 = imgv.update_pump(mut st, req_ch, res_ch, ctx)
+        assert t1.changed && !t1.quit && t1.status == imgv.STATUS_VERIFY_FAILED
+        assert st.phase == imgv.UpdatePhase.Available && !st.busy && !st.pending
+        assert st.version == "0.2.0" && st.asset_url == ut_asset_url() && st.sha256 == ut_sha_a()
+        assert imgv.MemoryUpdateCtrl.spawn_calls().is_empty()
+
+        let st2 = ut_downloading_state(2u64)
+        let p2 = res_ch.try_send(imgv.UpdateRes.Downloaded {
+            gen: 2u64,
+            status: imgv.UpdateDownloadStatus.Cancelled,
+        })
+        assert p2 is .Ok(_)
+        let t2 = imgv.update_pump(mut st2, req_ch, res_ch, ctx)
+        assert t2.changed && !t2.quit && t2.status == imgv.STATUS_DOWNLOAD_FAILED
+        assert st2.phase == imgv.UpdatePhase.Available && !st2.busy && !st2.pending
+
+        // Spawn failure: helper spawn attempts but returns false -> Available + spawn-failed.
+        let st3 = ut_downloading_state(2u64)
+        imgv.MemoryUpdateCtrl.push_spawn_reply(false)
+        let p3 = res_ch.try_send(imgv.UpdateRes.Downloaded {
+            gen: 2u64,
+            status: imgv.UpdateDownloadStatus.Ok,
+        })
+        assert p3 is .Ok(_)
+        let t3 = imgv.update_pump(mut st3, req_ch, res_ch, ctx)
+        assert t3.changed && !t3.quit && t3.status == imgv.STATUS_SPAWN_FAILED
+        assert st3.phase == imgv.UpdatePhase.Available && !st3.busy && !st3.pending
+        assert st3.version == "0.2.0" && st3.asset_url == ut_asset_url() && st3.sha256 == ut_sha_a()
+        let spawns = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns.len() == 1u64
+        assert spawns[0].exe == "/mem/imgv/updates/imgv-0.2.0.exe"
+        let fail_args: Vec<str> = [
+            "--apply-update",
+            "C:\\Apps\\imgv.exe",
+            "9",
+            "--page",
+            ut_page_url(),
+        ]
+        assert ut_tokens_eq(spawns[0].args, fail_args)
+
+        // Clicking retries: Downloading + pending, then pump sends a new Download with gen 3.
+        let retry = imgv.update_handle_click(mut st3, false)
+        assert retry.decision == imgv.UpdateClick.Start && retry.status == imgv.STATUS_DOWNLOADING
+        assert st3.phase == imgv.UpdatePhase.Downloading && st3.pending && st3.gen == 2u64
+        let t4 = imgv.update_pump(mut st3, req_ch, res_ch, ctx)
+        assert !t4.changed && t4.status == ""
+        assert st3.gen == 3u64 && st3.busy && !st3.pending
+        let sent = req_ch.try_recv()
+        assert sent is .Ok(_)
+        match sent {
+            .Ok(req) => match req {
+                .Download { gen, .. } => assert gen == 3u64,
+                _ => assert false,
+            },
+            .Err(_) => assert false,
+        }
+
+        std.sync.Channel.release<imgv.UpdateReq>(move req_ch)
+        std.sync.Channel.release<imgv.UpdateRes>(move res_ch)
+    }
+}
+
+test "update_pump fullscreen success omits window placement and spawns with --fullscreen" {
+    provide { imgv.UpdateSys.Memory } {
+        imgv.MemoryUpdateCtrl.set_local_appdata("/mem")
+        imgv.MemoryUpdateCtrl.set_exe_path("C:\\Apps\\imgv.exe")
+        imgv.MemoryUpdateCtrl.set_pid(77u32)
+        let placement = imgv.Placement { x: 1i32, y: 2i32, w: 300i32, h: 200i32, max: false }
+        imgv.MemoryUpdateCtrl.set_placement(.Some(placement))
+        let req_ch = std.sync.Channel.new<imgv.UpdateReq>(1u64)
+        let res_ch = std.sync.Channel.new<imgv.UpdateRes>(2u64)
+        let st = ut_downloading_state(2u64)
+        let p1 = res_ch.try_send(imgv.UpdateRes.Downloaded {
+            gen: 2u64,
+            status: imgv.UpdateDownloadStatus.Ok,
+        })
+        assert p1 is .Ok(_)
+        let ctx = imgv.UpdateApplyContext {
+            file_path: "C:\\a.png",
+            fullscreen: true,
+            hwnd: 888u64,
+        }
+        let tick = imgv.update_pump(mut st, req_ch, res_ch, ctx)
+        assert tick.quit && !tick.changed && tick.status == ""
+        assert imgv.MemoryUpdateCtrl.placement_get_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.full_path_calls() == ["C:\\a.png"]
+        let spawns = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns.len() == 1u64
+        let expected: Vec<str> = [
+            "--apply-update",
+            "C:\\Apps\\imgv.exe",
+            "77",
+            "--reopen",
+            "C:\\a.png",
+            "--fullscreen",
+            "--page",
+            ut_page_url(),
+        ]
+        assert ut_tokens_eq(spawns[0].args, expected)
+        std.sync.Channel.release<imgv.UpdateReq>(move req_ch)
+        std.sync.Channel.release<imgv.UpdateRes>(move res_ch)
+    }
+}
+
+test "spawn_update_helper omits --window when placement is unavailable and rejects bad state" {
+    provide { imgv.UpdateSys.Memory } {
+        imgv.MemoryUpdateCtrl.set_local_appdata("/mem")
+        imgv.MemoryUpdateCtrl.push_placement_get_reply(.None)
+        let st = ut_available_state()
+        assert imgv.spawn_update_helper(st, imgv.UpdateApplyContext { hwnd: 123u64 })
+        let spawns = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns.len() == 1u64
+        assert ut_tokens_eq(spawns[0].args, [
+            "--apply-update",
+            "C:\\MemPrograms\\imgv\\imgv.exe",
+            "4242",
+            "--page",
+            ut_page_url(),
+        ])
+        assert imgv.MemoryUpdateCtrl.placement_get_calls() == [123u64]
+
+        imgv.MemoryUpdateCtrl.reset()
+        let bad_sha = imgv.UpdateState {
+            phase: imgv.UpdatePhase.Available,
+            version: "0.2.0",
+            asset_url: ut_asset_url(),
+            sha256: "bad",
+            page_url: ut_page_url(),
+        }
+        assert !imgv.spawn_update_helper(bad_sha, imgv.UpdateApplyContext {})
+        let bad_version = imgv.UpdateState {
+            phase: imgv.UpdatePhase.Available,
+            version: "0.2",
+            asset_url: ut_asset_url(),
+            sha256: ut_sha_a(),
+            page_url: ut_page_url(),
+        }
+        assert !imgv.spawn_update_helper(bad_version, imgv.UpdateApplyContext {})
+        assert imgv.MemoryUpdateCtrl.spawn_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.local_appdata_calls() == 0u64
+    }
+}
+
+// --- Helper mode -----------------------------------------------------------------------------
+
+test "run_helper rejects bad arguments without any UpdateSys calls" {
+    provide { imgv.UpdateSys.Memory } {
+        let cases: Vec<Vec<str>> = [
+            [],
+            ["--apply-update"],
+            ["--apply-update", "C:\\imgv.exe"],
+            ["--apply-update", "relative\\imgv.exe", "12"],
+            ["--apply-update", "C:\\imgv.exe", "0"],
+            ["--apply-update", "C:\\imgv.exe", "12", "--bogus"],
+            ["--apply-update", "C:\\imgv.exe", "12", "--window", "1,2,3,4,0", "--fullscreen"],
+            ["--apply-update", "C:\\imgv.exe", "12", "--page", "https://example.com/x"],
+            ["--reopen", "C:\\a.png"],
+        ];
+        for c in cases {
+            let code = imgv.run_helper(c)
+            assert code == imgv.HELPER_EXIT_BAD_ARGS
+            assert code == 2u8
+            assert imgv.MemoryUpdateCtrl.wait_pid_calls().is_empty()
+            assert imgv.MemoryUpdateCtrl.stage_self_calls().is_empty()
+            assert imgv.MemoryUpdateCtrl.replace_exe_calls().is_empty()
+            assert imgv.MemoryUpdateCtrl.spawn_calls().is_empty()
+            assert imgv.MemoryUpdateCtrl.error_box_calls().is_empty()
+        }
+    }
+}
+
+test "run_helper wait timeout or error shows one error and stops before staging" {
+    provide { imgv.UpdateSys.Memory } {
+        let tokens = ut_helper_tokens_window()
+        imgv.MemoryUpdateCtrl.push_wait_pid_reply(.Timeout)
+        let code = imgv.run_helper(tokens)
+        assert code == imgv.HELPER_EXIT_WAIT_FAILED && code == 3u8
+        let waits = imgv.MemoryUpdateCtrl.wait_pid_calls()
+        assert waits.len() == 1u64
+        assert waits[0].pid == 4321u32
+        assert waits[0].timeout_ms == imgv.UPDATE_HELPER_WAIT_MS.to_u64()
+        let boxes = imgv.MemoryUpdateCtrl.error_box_calls()
+        assert boxes.len() == 1u64
+        assert boxes[0].text == imgv.helper_error_text(false)
+        assert boxes[0].page_url == ut_page_url()
+        assert imgv.MemoryUpdateCtrl.stage_self_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.replace_exe_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.spawn_calls().is_empty()
+
+        imgv.MemoryUpdateCtrl.reset()
+        imgv.MemoryUpdateCtrl.push_wait_pid_reply(.Error)
+        let code2 = imgv.run_helper(tokens)
+        assert code2 == imgv.HELPER_EXIT_WAIT_FAILED
+        assert imgv.MemoryUpdateCtrl.wait_pid_calls().len() == 1u64
+        assert imgv.MemoryUpdateCtrl.error_box_calls().len() == 1u64
+        assert imgv.MemoryUpdateCtrl.stage_self_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.replace_exe_calls().is_empty()
+        assert imgv.MemoryUpdateCtrl.spawn_calls().is_empty()
+    }
+}
+
+test "run_helper stage failure relaunches old exe with relaunch args and error box" {
+    provide { imgv.UpdateSys.Memory } {
+        let tokens = ut_helper_tokens_window()
+        imgv.MemoryUpdateCtrl.push_stage_self_reply(false)
+        let code = imgv.run_helper(tokens)
+        assert code == imgv.HELPER_EXIT_STAGE_FAILED && code == 4u8
+        let waits = imgv.MemoryUpdateCtrl.wait_pid_calls()
+        assert waits.len() == 1u64 && waits[0].pid == 4321u32
+        let stages = imgv.MemoryUpdateCtrl.stage_self_calls()
+        assert stages.len() == 1u64
+        assert stages[0].old_exe == "C:\\Program Files\\imgv\\imgv.exe"
+        assert stages[0].timeout_ms == imgv.UPDATE_REPLACE_RETRY_MS.to_u64()
+        assert imgv.MemoryUpdateCtrl.replace_exe_calls().is_empty()
+        let boxes = imgv.MemoryUpdateCtrl.error_box_calls()
+        assert boxes.len() == 1u64
+        assert boxes[0].text == imgv.helper_error_text(false)
+        assert boxes[0].page_url == ut_page_url()
+        let spawns = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns.len() == 1u64
+        assert spawns[0].exe == "C:\\Program Files\\imgv\\imgv.exe"
+        assert !spawns[0].detach
+        assert ut_tokens_eq(spawns[0].args, ut_expected_relaunch_window())
+
+        // If relaunching the old exe also fails, show the restart-failed box.
+        imgv.MemoryUpdateCtrl.reset()
+        imgv.MemoryUpdateCtrl.push_stage_self_reply(false)
+        imgv.MemoryUpdateCtrl.push_spawn_reply(false)
+        let code2 = imgv.run_helper(tokens)
+        assert code2 == imgv.HELPER_EXIT_RELAUNCH_FAILED && code2 == 6u8
+        let boxes2 = imgv.MemoryUpdateCtrl.error_box_calls()
+        assert boxes2.len() == 2u64
+        assert boxes2[0].text == imgv.helper_error_text(false)
+        assert boxes2[1].text == imgv.helper_error_text(true)
+        assert boxes2[0].page_url == ut_page_url() && boxes2[1].page_url == ut_page_url()
+        assert imgv.MemoryUpdateCtrl.spawn_calls().len() == 1u64
+        assert imgv.MemoryUpdateCtrl.replace_exe_calls().is_empty()
+    }
+}
+
+test "run_helper replace failure relaunches old exe with relaunch args and error box" {
+    provide { imgv.UpdateSys.Memory } {
+        let tokens = ut_helper_tokens_window()
+        imgv.MemoryUpdateCtrl.push_replace_exe_reply(false)
+        let code = imgv.run_helper(tokens)
+        assert code == imgv.HELPER_EXIT_REPLACE_FAILED && code == 5u8
+        let stages = imgv.MemoryUpdateCtrl.stage_self_calls()
+        assert stages.len() == 1u64 && stages[0].timeout_ms == imgv.UPDATE_REPLACE_RETRY_MS.to_u64()
+        let replaces = imgv.MemoryUpdateCtrl.replace_exe_calls()
+        assert replaces.len() == 1u64
+        assert replaces[0].old_exe == "C:\\Program Files\\imgv\\imgv.exe"
+        assert replaces[0].timeout_ms == imgv.UPDATE_REPLACE_RETRY_MS.to_u64()
+        let boxes = imgv.MemoryUpdateCtrl.error_box_calls()
+        assert boxes.len() == 1u64
+        assert boxes[0].text == imgv.helper_error_text(false)
+        assert boxes[0].page_url == ut_page_url()
+        let spawns = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns.len() == 1u64
+        assert spawns[0].exe == "C:\\Program Files\\imgv\\imgv.exe"
+        assert spawns[0].args.len() == 4u64
+        assert ut_tokens_eq(spawns[0].args, ut_expected_relaunch_window())
+
+        imgv.MemoryUpdateCtrl.reset()
+        imgv.MemoryUpdateCtrl.push_replace_exe_reply(false)
+        imgv.MemoryUpdateCtrl.push_spawn_reply(false)
+        let code2 = imgv.run_helper(tokens)
+        assert code2 == imgv.HELPER_EXIT_RELAUNCH_FAILED
+        let boxes2 = imgv.MemoryUpdateCtrl.error_box_calls()
+        assert boxes2.len() == 2u64
+        assert boxes2[0].text == imgv.helper_error_text(false)
+        assert boxes2[1].text == imgv.helper_error_text(true)
+        assert imgv.MemoryUpdateCtrl.replace_exe_calls().len() == 1u64
+    }
+}
+
+test "run_helper success relaunches old exe with only relaunch flags" {
+    provide { imgv.UpdateSys.Memory } {
+        let tokens = ut_helper_tokens_window()
+        let code = imgv.run_helper(tokens)
+        assert code == imgv.HELPER_EXIT_OK && code == 0u8
+        assert imgv.MemoryUpdateCtrl.error_box_calls().is_empty()
+        let waits = imgv.MemoryUpdateCtrl.wait_pid_calls()
+        assert waits.len() == 1u64 && waits[0].pid == 4321u32
+        assert waits[0].timeout_ms == imgv.UPDATE_HELPER_WAIT_MS.to_u64()
+        let stages = imgv.MemoryUpdateCtrl.stage_self_calls()
+        assert stages.len() == 1u64 && stages[0].old_exe == "C:\\Program Files\\imgv\\imgv.exe"
+        assert stages[0].timeout_ms == imgv.UPDATE_REPLACE_RETRY_MS.to_u64()
+        let replaces = imgv.MemoryUpdateCtrl.replace_exe_calls()
+        assert replaces.len() == 1u64 && replaces[0].old_exe == "C:\\Program Files\\imgv\\imgv.exe"
+        assert replaces[0].timeout_ms == imgv.UPDATE_REPLACE_RETRY_MS.to_u64()
+        let spawns = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns.len() == 1u64
+        assert spawns[0].exe == "C:\\Program Files\\imgv\\imgv.exe"
+        assert !spawns[0].detach
+        let args = spawns[0].args
+        assert args.len() == 4u64
+        assert ut_tokens_eq(args, ut_expected_relaunch_window())
+        // Helper-only flags/pid/page are never passed to the relaunched viewer.
+        assert args[0] != "--apply-update"
+        let j = 0u64
+        while j < args.len() {
+            assert args[j] != "--page"
+            assert args[j] != "4321"
+            j += 1u64
+        }
+
+        // Fullscreen helper args relaunch with --fullscreen only.
+        imgv.MemoryUpdateCtrl.reset()
+        let fs_tokens = ut_helper_tokens_fullscreen()
+        let code2 = imgv.run_helper(fs_tokens)
+        assert code2 == imgv.HELPER_EXIT_OK
+        let spawns2 = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns2.len() == 1u64
+        assert spawns2[0].exe == "C:/Program Files/imgv/imgv.exe"
+        assert ut_tokens_eq(spawns2[0].args, ut_expected_relaunch_fullscreen())
+        assert imgv.MemoryUpdateCtrl.error_box_calls().is_empty()
+
+        // Minimal helper args produce an empty relaunch argument list.
+        imgv.MemoryUpdateCtrl.reset()
+        let minimal: Vec<str> = ["--apply-update", "C:\\imgv.exe", "99"]
+        let code3 = imgv.run_helper(minimal)
+        assert code3 == imgv.HELPER_EXIT_OK
+        let spawns3 = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns3.len() == 1u64
+        assert spawns3[0].exe == "C:\\imgv.exe" && spawns3[0].args.is_empty()
+        assert !spawns3[0].detach
+    }
+}
+
+test "run_helper success with relaunch spawn failure shows restart-failed box" {
+    provide { imgv.UpdateSys.Memory } {
+        let tokens = ut_helper_tokens_fullscreen()
+        imgv.MemoryUpdateCtrl.push_spawn_reply(false)
+        let code = imgv.run_helper(tokens)
+        assert code == imgv.HELPER_EXIT_RELAUNCH_FAILED && code == 6u8
+        let stages = imgv.MemoryUpdateCtrl.stage_self_calls()
+        assert stages.len() == 1u64
+        let replaces = imgv.MemoryUpdateCtrl.replace_exe_calls()
+        assert replaces.len() == 1u64
+        let spawns = imgv.MemoryUpdateCtrl.spawn_calls()
+        assert spawns.len() == 1u64
+        assert ut_tokens_eq(spawns[0].args, ut_expected_relaunch_fullscreen())
+        let boxes = imgv.MemoryUpdateCtrl.error_box_calls()
+        assert boxes.len() == 1u64
+        assert boxes[0].text == imgv.helper_error_text(true)
+        assert boxes[0].page_url == ut_page_url()
+    }
+}

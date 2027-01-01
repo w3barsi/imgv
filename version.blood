@@ -1,0 +1,876 @@
+/// Pure update model: version constants, SemVer/tag checks, GitHub release JSON parsing,
+/// URL policy, SHA-256/checksum parsing, window placement and helper/relaunch arguments.
+/// No I/O, no FFI: everything here is deterministic and unit-tested in version_tests.blood.
+namespace imgv
+
+/// Single source of truth for the app version. Must match package.blood's `version`.
+pub const APP_VERSION: str = "0.1.0"
+pub const REPO_OWNER: str = "w3barsi"
+pub const REPO_NAME: str = "imgv"
+
+/// Release asset contract (stable names required by the updater).
+pub const UPDATE_ASSET_NAME: str = "imgv.exe"
+pub const CHECKSUM_ASSET_NAME: str = "imgv.exe.sha256"
+
+/// Download/response caps and timing defaults shared with the update worker and C shim.
+pub const MAX_UPDATE_BYTES: u64 = 20_971_520u64
+pub const MAX_RELEASE_RESPONSE_BYTES: u64 = 1_048_576u64
+pub const MAX_CHECKSUM_RESPONSE_BYTES: u64 = 4096u64
+pub const UPDATE_POLL_NS: u64 = 50_000_000u64
+pub const UPDATE_CONNECT_TIMEOUT_MS: u32 = 5000u32
+pub const UPDATE_REQUEST_TIMEOUT_MS: u32 = 10_000u32
+pub const UPDATE_DOWNLOAD_TIMEOUT_MS: u32 = 120_000u32
+pub const UPDATE_HELPER_WAIT_MS: u32 = 15_000u32
+pub const UPDATE_REPLACE_RETRY_MS: u32 = 10_000u32
+pub const UPDATE_STALE_PART_AGE_NS: u64 = 3_600_000_000_000u64
+pub const UPDATE_STALE_EXE_AGE_NS: u64 = 86_400_000_000_000u64
+
+/// User-facing update status and button texts (plan sections 3 and 5).
+pub const STATUS_SAVE_FIRST: str = "Save your changes before updating."
+pub const STATUS_DOWNLOADING: str = "Downloading update…"
+pub const STATUS_SPAWN_FAILED: str = "Couldn't start the update."
+pub const STATUS_DOWNLOAD_FAILED: str = "Couldn't download the update."
+pub const STATUS_VERIFY_FAILED: str = "Couldn't verify the update."
+pub const BUTTON_UPDATING_LABEL: str = "Updating…"
+pub const HELPER_ERROR_TEXT: str = "imgv couldn't install the update. The current version was kept. Open the release page?"
+pub const HELPER_RESTART_ERROR_TEXT: str = "imgv couldn't install the update. The current version was kept, but imgv couldn't restart. Launch imgv manually. Open the release page?"
+
+/// A parsed validated update offered by GitHub's latest release endpoint.
+@derive(Eq, Show)
+pub struct UpdateInfo {
+    /// Normalized `MAJOR.MINOR.PATCH` without a leading `v`.
+    pub version: str
+    /// Original release tag, strictly `vMAJOR.MINOR.PATCH`.
+    pub tag: str
+    /// Browser/download URL of the `imgv.exe` asset (passes [[is_valid_asset_url]]).
+    pub asset_url: str
+    /// Normalized lowercase 64-hex SHA-256, or empty when [[checksum_url]] must be fetched.
+    pub sha256: str
+    /// URL of `imgv.exe.sha256` (passes [[is_valid_asset_url]]), or empty when the API digest was used.
+    pub checksum_url: str
+    /// Asset size reported by the API, or 0 when absent.
+    pub size: u64
+    /// Validated release page URL, or empty when absent/invalid.
+    pub page_url: str
+}
+
+/// Strict SemVer core version: MAJOR.MINOR.PATCH numeric components.
+@derive(Eq, Show, Copy)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+/// Parses strict `MAJOR.MINOR.PATCH` (no leading `v`, no suffix, no leading zeros, u64 bounds).
+pub fn semver_parse(text: str) -> Option<SemVer> {
+    let n = text.len()
+    if n == 0u64 { return .None }
+    let dot1: Option<u64> = .None
+    let dot2: Option<u64> = .None
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == '.' {
+            if dot1 is .None {
+                dot1 = .Some(i)
+            } else if dot2 is .None {
+                dot2 = .Some(i)
+            } else {
+                return .None
+            }
+        } else if !ver_is_digit(b) {
+            return .None
+        }
+        i += 1u64
+    }
+    let a = match dot1 {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let b = match dot2 {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if b < a { return .None }
+    let major = match ver_parse_component(text, 0u64, a) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let minor = match ver_parse_component(text, a + 1u64, b) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let patch = match ver_parse_component(text, b + 1u64, n) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(SemVer { major, minor, patch })
+}
+
+/// True when `remote` is a strictly newer version than `local`. Both may carry one leading `v`;
+/// malformed input on either side returns false (safe "no update").
+pub fn semver_newer(local: str, remote: str) -> bool {
+    let a = match ver_semver_parse_optional_v(local) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let b = match ver_semver_parse_optional_v(remote) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if b.major != a.major { return b.major > a.major }
+    if b.minor != a.minor { return b.minor > a.minor }
+    b.patch > a.patch
+}
+
+/// Normalizes a 64-hex SHA-256 string to lowercase; returns `.None` unless exactly 64 hex chars.
+pub fn normalize_sha256(text: str) -> Option<str> {
+    if !is_valid_sha256(text) { return .None }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let bytes: [u8] = text
+    let i = 0u64
+    while i < 64u64 {
+        out.push_byte(ver_lower_ascii(bytes[i]))
+        i += 1u64
+    }
+    match try { out.into_str()? } {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// True when `text` is exactly 64 ASCII hex digits (either case).
+pub fn is_valid_sha256(text: str) -> bool {
+    if text.len() != 64u64 { return false }
+    let bytes: [u8] = text
+    let i = 0u64
+    while i < 64u64 {
+        if !ver_is_hex(bytes[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses the release checksum file: optional outer whitespace, first token exactly 64 hex
+/// (normalized lowercase), optional second token `imgv.exe` or `*imgv.exe`; anything else fails.
+pub fn parse_checksum_file(text: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let parts = trimmed.split_whitespace()
+    if parts.len() == 0u64 || parts.len() > 2u64 { return .None }
+    let sha = match normalize_sha256(parts[0]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if parts.len() == 2u64 {
+        let name = parts[1]
+        if !(name == "imgv.exe" || name == "*imgv.exe") { return .None }
+    }
+    .Some(sha)
+}
+
+/// UTF-8 validating variant of [[parse_checksum_file]] for raw HTTP response bytes.
+pub fn parse_checksum_bytes(body: [u8]) -> Option<str> {
+    match try { std.text.from_utf8_slice(body)? } {
+        .Ok(text) => parse_checksum_file(text),
+        .Err(_) => .None,
+    }
+}
+
+/// True when `url` is an allowed release asset / checksum URL:
+/// `https://github.com/w3barsi/imgv/releases/download/...`, no userinfo/port/query/fragment,
+/// no `..` (or `.`/empty) path segment after percent-decoding.
+pub fn is_valid_asset_url(url: str) -> bool {
+    ver_url_path_passes(url, ver_asset_path_prefix())
+}
+
+/// Checksum asset URLs follow the same policy as the executable asset URL.
+pub fn is_valid_checksum_url(url: str) -> bool {
+    is_valid_asset_url(url)
+}
+
+/// True when `url` is an allowed release page URL:
+/// `https://github.com/w3barsi/imgv/releases/...` with the same authority/query/traversal rules.
+pub fn is_valid_page_url(url: str) -> bool {
+    ver_url_path_passes(url, ver_page_path_prefix())
+}
+
+/// Parses GitHub's `releases/latest` JSON. Returns `.None` for malformed JSON, missing fields,
+/// non-`vX.Y.Z` tags, tags not strictly newer than [[APP_VERSION]], bad asset URLs, oversized
+/// assets or unusable/malformed digests/checksums. Never traps on hostile input.
+pub fn release_from_json(body: [u8]) -> Option<UpdateInfo> {
+    match try { ver_release_from_json(body)? } {
+        .Ok(v) => v,
+        .Err(_) => .None,
+    }
+}
+
+/// Window placement captured from the old window and restored in the new one (plan section 5).
+@derive(Eq, Show, Copy)
+pub struct WindowPlacement {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub max: bool
+}
+
+/// Parses `x,y,w,h,max` with signed 32-bit x/y, positive w/h, and max exactly 0 or 1.
+pub fn parse_window_placement(text: str) -> Option<WindowPlacement> {
+    let parts = text.split(",")
+    if parts.len() != 5u64 { return .None }
+    let x = match ver_parse_i32(parts[0]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let y = match ver_parse_i32(parts[1]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let w = match ver_parse_i32(parts[2]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let h = match ver_parse_i32(parts[3]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if w <= 0i32 || h <= 0i32 { return .None }
+    let max_text = parts[4]
+    let max = false
+    if max_text == "0" {
+        max = false
+    } else if max_text == "1" {
+        max = true
+    } else {
+        return .None
+    }
+    .Some(WindowPlacement { x, y, w, h, max })
+}
+
+/// Canonical `x,y,w,h,max` text for [[WindowPlacement]].
+pub fn WindowPlacement.format(p: WindowPlacement) -> str {
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    b.push_i64(p.x.to_i64())
+    b.push_byte(44u8)
+    b.push_i64(p.y.to_i64())
+    b.push_byte(44u8)
+    b.push_i64(p.w.to_i64())
+    b.push_byte(44u8)
+    b.push_i64(p.h.to_i64())
+    b.push_byte(44u8)
+    b.push_byte(if p.max { 49u8 } else { 48u8 })
+    match try { b.into_str()? } {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+/// Parsed helper-mode arguments from
+/// `--apply-update <current_exe> <pid> [--reopen <abs>] [--window x,y,w,h,max] [--fullscreen] [--page <url>]`.
+@derive(Eq, Show)
+pub struct HelperArgs {
+    pub current_exe: str
+    pub pid: u32
+    /// Absolute file to reopen (empty when none).
+    pub reopen: str = ""
+    /// Placement to apply (`.None` when omitted or when fullscreen is set).
+    pub window: Option<WindowPlacement> = .None
+    pub fullscreen: bool = false
+    /// Validated release page URL for the helper error box (empty when none).
+    pub page_url: str = ""
+}
+
+/// Parsed relaunch flags for the old/new viewer: `[--reopen <abs>] [--window ...] [--fullscreen]`.
+@derive(Eq, Show)
+pub struct RelaunchArgs {
+    pub reopen: str = ""
+    pub window: Option<WindowPlacement> = .None
+    pub fullscreen: bool = false
+}
+
+/// Builds the helper token array (no Windows quoting; args are already split tokens). When
+/// `fullscreen` is true the placement is intentionally omitted (plan section 5). `--page` is
+/// included only when non-empty.
+pub fn build_helper_args(a: HelperArgs) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(12u64)
+    out.push("--apply-update")
+    out.push(a.current_exe.clone())
+    out.push(ver_u64_str(a.pid.to_u64()))
+    if !a.reopen.is_empty() {
+        out.push("--reopen")
+        out.push(a.reopen.clone())
+    }
+    if a.fullscreen {
+        out.push("--fullscreen")
+    } else if a.window is .Some(w) {
+        out.push("--window")
+        out.push(w.format())
+    }
+    if !a.page_url.is_empty() {
+        out.push("--page")
+        out.push(a.page_url.clone())
+    }
+    out
+}
+
+/// Parses and validates helper tokens (including the leading `--apply-update`). Returns `.None`
+/// for unknown/missing/duplicate flags, a bad/relative path, non-numeric/zero/out-of-range pid,
+/// bad placement, both `--window` and `--fullscreen`, or an invalid `--page` URL.
+pub fn parse_helper_args(args: [str]) -> Option<HelperArgs> {
+    let n = args.len()
+    if n < 3u64 { return .None }
+    if args[0] != "--apply-update" { return .None }
+    let current_exe = args[1].clone()
+    if !ver_is_abs_path(current_exe) { return .None }
+    let pid = match ver_parse_pid(args[2]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let reopen = ""
+    let window: Option<WindowPlacement> = .None
+    let fullscreen = false
+    let page_url = ""
+    let seen_reopen = false
+    let i = 3u64
+    while i < n {
+        let a = args[i]
+        if a == "--reopen" {
+            if seen_reopen || n - i < 2u64 { return .None }
+            let path = args[i + 1u64]
+            if path.is_empty() || !ver_is_abs_path(path) { return .None }
+            reopen = path.clone()
+            seen_reopen = true
+            i += 2u64
+        } else if a == "--window" {
+            if window is .Some(_) || n - i < 2u64 { return .None }
+            let w = match parse_window_placement(args[i + 1u64]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            window = .Some(w)
+            i += 2u64
+        } else if a == "--fullscreen" {
+            if fullscreen { return .None }
+            fullscreen = true
+            i += 1u64
+        } else if a == "--page" {
+            if !page_url.is_empty() || n - i < 2u64 { return .None }
+            let p = args[i + 1u64]
+            if !is_valid_page_url(p) { return .None }
+            page_url = p.clone()
+            i += 2u64
+        } else {
+            return .None
+        }
+    }
+    if fullscreen && window is .Some(_) { return .None }
+    .Some(HelperArgs { current_exe, pid, reopen, window, fullscreen, page_url })
+}
+
+/// Builds the relaunch token array for the viewer. When `fullscreen` is true the placement is
+/// omitted (the new window opens fullscreen and exits to its default normal size).
+pub fn build_relaunch_args(a: RelaunchArgs) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(8u64)
+    if !a.reopen.is_empty() {
+        out.push("--reopen")
+        out.push(a.reopen.clone())
+    }
+    if a.fullscreen {
+        out.push("--fullscreen")
+    } else if a.window is .Some(w) {
+        out.push("--window")
+        out.push(w.format())
+    }
+    out
+}
+
+/// Parses and validates relaunch tokens. Empty input is valid (all fields default/off).
+/// Unknown/duplicate flags, bad paths/placements and `--window` together with `--fullscreen`
+/// return `.None`.
+pub fn parse_relaunch_args(args: [str]) -> Option<RelaunchArgs> {
+    let n = args.len()
+    let reopen = ""
+    let window: Option<WindowPlacement> = .None
+    let fullscreen = false
+    let seen_reopen = false
+    let i = 0u64
+    while i < n {
+        let a = args[i]
+        if a == "--reopen" {
+            if seen_reopen || n - i < 2u64 { return .None }
+            let path = args[i + 1u64]
+            if path.is_empty() || !ver_is_abs_path(path) { return .None }
+            reopen = path.clone()
+            seen_reopen = true
+            i += 2u64
+        } else if a == "--window" {
+            if window is .Some(_) || n - i < 2u64 { return .None }
+            let w = match parse_window_placement(args[i + 1u64]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            window = .Some(w)
+            i += 2u64
+        } else if a == "--fullscreen" {
+            if fullscreen { return .None }
+            fullscreen = true
+            i += 1u64
+        } else {
+            return .None
+        }
+    }
+    if fullscreen && window is .Some(_) { return .None }
+    .Some(RelaunchArgs { reopen, window, fullscreen })
+}
+
+/// Toolbar label for an available update; `compact` selects `Update vX.Y.Z` over
+/// `Update to vX.Y.Z`.
+pub fn update_button_label(version: str, compact: bool) -> str {
+    if compact {
+        std.text.concat("Update v", version)
+    } else {
+        std.text.concat("Update to v", version)
+    }
+}
+
+/// Helper error box text; `restart_failed` adds the launch-manually instruction.
+pub fn helper_error_text(restart_failed: bool) -> str {
+    if restart_failed {
+        HELPER_RESTART_ERROR_TEXT.clone()
+    } else {
+        HELPER_ERROR_TEXT.clone()
+    }
+}
+
+/// Inputs for [[update_click_decision]]: unsaved edits and whether the phase is Available.
+@derive(Eq, Show, Copy)
+pub struct UpdateClickState {
+    pub modified: bool
+    pub available: bool
+}
+
+/// Pure decision for clicking the update button while in phase Available / any other phase.
+@derive(Eq, Show, Copy)
+pub enum UpdateClick {
+    SaveFirst
+    Start
+    Ignore
+}
+
+/// Modified changes block the update; otherwise an available update starts downloading;
+/// all other phases ignore clicks.
+pub fn update_click_decision(state: UpdateClickState) -> UpdateClick {
+    if !state.available {
+        UpdateClick.Ignore
+    } else if state.modified {
+        UpdateClick.SaveFirst
+    } else {
+        UpdateClick.Start
+    }
+}
+
+// --- Internal helpers -----------------------------------------------------------------------
+
+fn ver_is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn ver_is_hex(b: u8) -> bool {
+    ver_is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn ver_lower_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn ver_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+fn ver_parse_component(s: str, from: u64, to: u64) -> Option<u64> {
+    if from >= to { return .None }
+    if to - from > 1u64 && s.byte(from) == 48u8 { return .None }
+    let v = 0u64
+    let i = from
+    while i < to {
+        let b = s.byte(i)
+        if !ver_is_digit(b) { return .None }
+        let d = b.to_u64() - 48u64
+        if v > (std.u64.MAX - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+        i += 1u64
+    }
+    .Some(v)
+}
+
+fn ver_semver_parse_optional_v(text: str) -> Option<SemVer> {
+    if text.len() > 0u64 && text.byte(0u64) == 118u8 {
+        if text.len() == 1u64 { return .None }
+        return semver_parse(text[1u64..text.len()].clone())
+    }
+    semver_parse(text)
+}
+
+fn ver_tag_semver(tag: str) -> Option<SemVer> {
+    if tag.len() <= 1u64 || tag.byte(0u64) != 118u8 { return .None }
+    semver_parse(tag[1u64..tag.len()].clone())
+}
+
+fn ver_digest_sha(text: str) -> Option<str> {
+    if !text.starts_with("sha256:") { return .None }
+    if text.len() != 71u64 { return .None }
+    normalize_sha256(text[7u64..text.len()].clone())
+}
+
+fn ver_release_from_json(body: [u8]) -> Option<UpdateInfo> fails { std.json.Bad } {
+    let stream = std.json.Cursor.new(body)
+    let doc = match stream.next_doc()? {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    if !stream.at_end() { return .None }
+    ver_parse_release(doc)?
+}
+
+fn ver_parse_release(root: std.json.Cursor) -> Option<UpdateInfo> fails { std.json.Bad } {
+    if root.kind()? != .Object { return .None }
+    match root.opt_bool("prerelease")? {
+        .Some(true) => return .None,
+        _ => {}
+    }
+    match root.opt_bool("draft")? {
+        .Some(true) => return .None,
+        _ => {}
+    }
+    let tag_name = match root.opt_str("tag_name")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if ver_tag_semver(tag_name) is .None { return .None }
+    if !semver_newer(APP_VERSION, tag_name) { return .None }
+    let version = tag_name[1u64..tag_name.len()].clone()
+
+    let assets_cur = match root.opt_field("assets")? {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if assets_cur.kind()? != .Array { return .None }
+
+    let exe_found = false
+    let exe_url = ""
+    let exe_size = 0u64
+    let exe_digest_present = false
+    let exe_digest_invalid = false
+    let exe_digest_sha = ""
+    let checksum_found = false
+    let checksum_url = ""
+    let checksum_url_missing = false
+
+    let iter = assets_cur
+    while true {
+        let elem = match iter.next_elem()? {
+            .Some(e) => e,
+            .None => break,
+        }
+        if elem.kind()? != .Object { return .None }
+        let name_opt = elem.opt_str("name")?
+        match name_opt {
+            .None => {}
+            .Some(name) => {
+                if name == UPDATE_ASSET_NAME {
+                    if exe_found { return .None }
+                    exe_found = true
+                    let url = match elem.opt_str("browser_download_url")? {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    exe_url = url
+                    match elem.opt_u64("size")? {
+                        .Some(sz) => {
+                            if sz > MAX_UPDATE_BYTES { return .None }
+                            exe_size = sz
+                        }
+                        .None => { exe_size = 0u64 }
+                    }
+                    match elem.get_field("digest")? {
+                        .None => { exe_digest_present = false }
+                        .Some(d) => {
+                            if d.kind()? == .Null {
+                                exe_digest_present = false
+                            } else if d.kind()? != .Str {
+                                exe_digest_present = true
+                                exe_digest_invalid = true
+                            } else {
+                                exe_digest_present = true
+                                let ds = d.as_str()?
+                                match ver_digest_sha(ds) {
+                                    .Some(sha) => { exe_digest_sha = sha }
+                                    .None => { exe_digest_invalid = true }
+                                }
+                            }
+                        }
+                    }
+                } else if name == CHECKSUM_ASSET_NAME {
+                    if checksum_found { return .None }
+                    checksum_found = true
+                    match elem.opt_str("browser_download_url")? {
+                        .Some(v) => { checksum_url = v }
+                        .None => { checksum_url_missing = true }
+                    }
+                }
+            }
+        }
+    }
+
+    if !exe_found { return .None }
+    if exe_digest_invalid { return .None }
+    if !is_valid_asset_url(exe_url) { return .None }
+
+    let sha256 = ""
+    let checksum_out = ""
+    if exe_digest_present {
+        if exe_digest_sha.is_empty() { return .None }
+        sha256 = exe_digest_sha
+    } else {
+        if !checksum_found || checksum_url_missing { return .None }
+        if !is_valid_checksum_url(checksum_url) { return .None }
+        checksum_out = checksum_url
+    }
+
+    let page_url = ""
+    match root.get_field("html_url")? {
+        .None => {}
+        .Some(h) => {
+            if h.kind()? == .Str {
+                let hs = h.as_str()?
+                if is_valid_page_url(hs) { page_url = hs }
+            }
+        }
+    }
+
+    .Some(UpdateInfo {
+        version,
+        tag: tag_name,
+        asset_url: exe_url,
+        sha256,
+        checksum_url: checksum_out,
+        size: exe_size,
+        page_url,
+    })
+}
+
+fn ver_url_all_safe(url: str) -> bool {
+    let bytes: [u8] = url
+    let n = bytes.len
+    let i = 0u64
+    while i < n {
+        let b = bytes[i]
+        if b < 33u8 || b > 126u8 { return false }
+        if b == 92u8 || b == 63u8 || b == 35u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn ver_ascii_eq_ci(a: str, b: str) -> bool {
+    let n = a.len()
+    if b.len() != n { return false }
+    let i = 0u64
+    while i < n {
+        if ver_lower_ascii(a.byte(i)) != ver_lower_ascii(b.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn ver_https_github_path(url: str) -> Option<str> {
+    if !ver_url_all_safe(url) { return .None }
+    if !url.starts_with("https://") { return .None }
+    let n = url.len()
+    let i = 8u64
+    let slash = 0u64
+    let found = false
+    while i < n {
+        let b = url.byte(i)
+        if b == 47u8 {
+            slash = i
+            found = true
+            break
+        }
+        if b == 64u8 || b == 58u8 { return .None }
+        i += 1u64
+    }
+    if !found || slash == 8u64 { return .None }
+    let host = url[8u64..slash].clone()
+    if !ver_ascii_eq_ci(host, "github.com") { return .None }
+    .Some(url[slash..n].clone())
+}
+
+fn ver_repo_base_prefix() -> str {
+    let a = std.text.concat("/", REPO_OWNER)
+    let b = std.text.concat(a, "/")
+    let c = std.text.concat(b, REPO_NAME)
+    std.text.concat(c, "/releases/")
+}
+
+fn ver_asset_path_prefix() -> str {
+    std.text.concat(ver_repo_base_prefix(), "download/")
+}
+
+fn ver_page_path_prefix() -> str {
+    ver_repo_base_prefix()
+}
+
+fn ver_decode_path(path: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(path.len())
+    let bytes: [u8] = path
+    let n = bytes.len
+    let i = 0u64
+    while i < n {
+        let c = bytes[i]
+        if c == 37u8 {
+            if n - i < 3u64 { return .None }
+            let hi = match ver_hex_val(bytes[i + 1u64]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let lo = match ver_hex_val(bytes[i + 2u64]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let d = (hi << 4u8) | lo
+            if d < 32u8 || d == 127u8 || d == 92u8 { return .None }
+            out.push(d)
+            i += 3u64
+        } else {
+            if c < 32u8 || c == 127u8 || c == 92u8 { return .None }
+            out.push(c)
+            i += 1u64
+        }
+    }
+    .Some(out)
+}
+
+fn ver_bytes_start_with(data: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if data.len() < p.len() { return false }
+    let i = 0u64
+    while i < p.len() {
+        if data[i] != p[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn ver_path_segments_safe(path: [u8]) -> bool {
+    let n = path.len()
+    if n < 2u64 || path[0] != 47u8 { return false }
+    let seg_start = 1u64
+    let i = 1u64
+    while i <= n {
+        if i == n || path[i] == 47u8 {
+            let len = i - seg_start
+            if len == 0u64 { return false }
+            if path[seg_start] == 46u8 {
+                if len == 1u64 { return false }
+                if len == 2u64 && path[seg_start + 1u64] == 46u8 { return false }
+            }
+            if i == n { break }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn ver_url_path_passes(url: str, prefix: str) -> bool {
+    let path = match ver_https_github_path(url) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let decoded = match ver_decode_path(path) {
+        .Some(d) => d,
+        .None => return false,
+    }
+    let data: [u8] = std.Vec.view_of(decoded)
+    if !ver_bytes_start_with(data, prefix) { return false }
+    if data.len() <= prefix.len() { return false }
+    ver_path_segments_safe(data)
+}
+
+fn ver_parse_i32(text: str) -> Option<i32> {
+    let n = text.len()
+    if n == 0u64 { return .None }
+    let neg = false
+    let start = 0u64
+    if text.byte(0u64) == 45u8 {
+        neg = true
+        start = 1u64
+    }
+    if start >= n { return .None }
+    let mag = 0u64
+    let i = start
+    while i < n {
+        let b = text.byte(i)
+        if !ver_is_digit(b) { return .None }
+        let d = b.to_u64() - 48u64
+        if mag > (std.u64.MAX - d) / 10u64 { return .None }
+        mag = mag * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if mag > 2147483648u64 { return .None }
+        if mag == 2147483648u64 { return .Some(std.i32.MIN) }
+        let v = mag.to_i32()
+        .Some(0i32 - v)
+    } else {
+        if mag > 2147483647u64 { return .None }
+        .Some(mag.to_i32())
+    }
+}
+
+fn ver_parse_pid(text: str) -> Option<u32> {
+    let n = text.len()
+    if n == 0u64 { return .None }
+    let v = 0u64
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if !ver_is_digit(b) { return .None }
+        let d = b.to_u64() - 48u64
+        if v > (4294967295u64 - d) / 10u64 { return .None }
+        v = v * 10u64 + d
+        i += 1u64
+    }
+    if v == 0u64 || v > 4294967295u64 { return .None }
+    .Some(v.to_u32())
+}
+
+fn ver_is_abs_path(path: str) -> bool {
+    let n = path.len()
+    if n < 2u64 { return false }
+    let b0 = path.byte(0u64)
+    if n >= 3u64 && ((b0 >= 65u8 && b0 <= 90u8) || (b0 >= 97u8 && b0 <= 122u8)) && path.byte(1u64) == 58u8 {
+        let sep = path.byte(2u64)
+        if sep == 92u8 || sep == 47u8 { return true }
+    }
+    // UNC (`\\server\share`) or forward-slash equivalent; a single leading separator is not
+    // accepted as a fully qualified path.
+    if n >= 4u64 && b0 == 92u8 && path.byte(1u64) == 92u8 { return true }
+    if n >= 4u64 && b0 == 47u8 && path.byte(1u64) == 47u8 { return true }
+    false
+}
+
+fn ver_u64_str(v: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    b.push_u64(v)
+    match try { b.into_str()? } {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
